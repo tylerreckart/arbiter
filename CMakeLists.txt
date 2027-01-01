@@ -207,6 +207,7 @@ set(ARBITER_SOURCES
     src/core/agent_spec.cpp
     src/core/tool_registry.cpp
     src/core/builtin_tools.cpp
+    src/core/domain_tools.cpp
     src/core/jit_synthesizer.cpp
     src/core/runtime.cpp
     src/core/cli_runner.cpp
@@ -2015,6 +2016,7 @@ if(INDEX_BUILD_TESTS)
     # /v1/intent, /v1/reconcile, /v1/conversations/:id/messages).
     add_executable(unit_api_v2
         tests/test_api_v2.cpp
+        src/core/domain_tools.cpp
         src/api_server.cpp
         src/api/auth.cpp
         src/api/event_logger.cpp
@@ -2085,6 +2087,45 @@ if(INDEX_BUILD_TESTS)
     endif()
     arbiter_stage_onnxruntime(unit_api_v2)
     add_test(NAME unit_api_v2 COMMAND unit_api_v2)
+
+    add_executable(unit_core_domain_tools
+        tests/test_core_domain_tools.cpp
+        src/core/domain_tools.cpp
+        src/tenant_store.cpp
+        src/schedule_parser.cpp
+        src/a2a/types.cpp
+        src/a2a/http.cpp
+        src/a2a/sse_reader.cpp
+        src/a2a/client.cpp
+        src/a2a/manager.cpp
+    )
+    target_include_directories(unit_core_domain_tools PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/third_party/doctest
+        ${OPENSSL_INCLUDE_DIR}
+    )
+    target_link_libraries(unit_core_domain_tools PRIVATE
+        arbiter_core
+        Threads::Threads
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        CURL::libcurl
+        SQLite3::SQLite3
+    )
+    if(OPENSSL_USE_STATIC_LIBS)
+        target_link_libraries(unit_core_domain_tools PRIVATE ZLIB::ZLIB)
+    endif()
+    if(APPLE)
+        set_target_properties(unit_core_domain_tools PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH "@loader_path")
+    else()
+        set_target_properties(unit_core_domain_tools PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH "$ORIGIN")
+    endif()
+    arbiter_stage_onnxruntime(unit_core_domain_tools)
+    add_test(NAME unit_core_domain_tools COMMAND unit_core_domain_tools)
 
     # tui_design.cpp includes themes_data.h — wire every unit target that
     # compiles it to the embed generator (same header as the main binary).

@@ -21,6 +21,7 @@
 #include "core/agent_spec.h"
 #include "core/builtin_tools.h"
 #include "core/cli_runner.h"
+#include "core/domain_tools.h"
 #include "core/jit_synthesizer.h"
 #include "core/runtime.h"
 #include "core/tool_registry.h"
@@ -5218,6 +5219,12 @@ void handle_reconcile_post(int fd, const HttpRequest& req,
         }
         core::register_builtin_tools(reg, bcfg);
 
+        core::DomainToolsConfig dcfg;
+        dcfg.tenants = &tenants;
+        dcfg.tenant_id = tenant.id;
+        dcfg.a2a_manager = core::load_a2a_manager(opts.a2a_agents_path);
+        core::register_domain_tools(reg, dcfg);
+
         IntentRouteConfig rcfg = intent_route_config_from_env();
         core::JitConfig jcfg;
         jcfg.default_model = core::default_v2_model();
@@ -5773,7 +5780,8 @@ std::unique_ptr<V2TenantRuntime> build_v2_tenant_runtime(
     const std::string& target_agent_id,
     WriteInterceptor write_interceptor,
     const std::function<void(const std::string&)>& log_error,
-    std::string& err_out) {
+    std::string& err_out,
+    int64_t conversation_id = 0) {
     auto out = std::make_unique<V2TenantRuntime>();
     try {
         out->client = std::make_unique<ApiClient>(opts.api_keys);
@@ -5848,6 +5856,14 @@ std::unique_ptr<V2TenantRuntime> build_v2_tenant_runtime(
         bcfg.mcp_invoker = make_mcp_invoker_callback(mcp_mgr);
     }
     core::register_builtin_tools(reg, bcfg);
+
+    core::DomainToolsConfig dcfg;
+    dcfg.tenants = &tenants;
+    dcfg.tenant_id = tenant.id;
+    dcfg.conversation_id = conversation_id;
+    dcfg.a2a_manager = core::load_a2a_manager(opts.a2a_agents_path, log_error);
+    dcfg.log_error = log_error;
+    core::register_domain_tools(reg, dcfg);
 
     IntentRouteConfig rcfg = intent_route_config_from_env();
     core::JitConfig jcfg;
@@ -7575,6 +7591,15 @@ void handle_orchestrate(int fd, const HttpRequest& req,
     }
     core::register_builtin_tools(reg, bcfg);
 
+    core::DomainToolsConfig dcfg;
+    dcfg.tenants = &tenants;
+    dcfg.tenant_id = tenant.id;
+    dcfg.conversation_id = conversation_id;
+    dcfg.a2a_manager = core::load_a2a_manager(opts.a2a_agents_path,
+        [&log_error](const std::string& m) { log_error(m); });
+    dcfg.log_error = [&log_error](const std::string& m) { log_error(m); };
+    core::register_domain_tools(reg, dcfg);
+
     const std::string model_override = body->get_string("model", "");
     IntentRouteConfig rcfg = intent_route_config_from_env();
     core::JitConfig jcfg;
@@ -7994,7 +8019,7 @@ BlockingTurnResult run_v2_blocking_turn(
     std::string init_err;
     auto v2 = build_v2_tenant_runtime(
         opts, tenants, tenant, agent_id, /*write_interceptor=*/nullptr,
-        log_err, init_err);
+        log_err, init_err, conversation_id);
     if (!v2) {
         out.init_failed = true;
         out.error = init_err;

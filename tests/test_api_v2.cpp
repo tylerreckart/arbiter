@@ -838,3 +838,91 @@ TEST_CASE("A2A message/send and message/stream run on v2 CoreRuntime") {
     CHECK(stream_resp.body.find("Hello from v2 A2A agent.") != std::string::npos);
     CHECK(stream_resp.body.find("\"state\":\"completed\"") != std::string::npos);
 }
+
+TEST_CASE("Conversation turn executes native v2 domain tools and persists to REST surfaces") {
+    std::atomic<int> call_num{0};
+    TestHarness h("domain_tools", [&](const ApiRequest& req, bool, const StreamCallback* cb) {
+        int n = call_num.fetch_add(1);
+        ApiResponse r;
+        r.ok = true;
+        r.input_tokens = 20;
+        r.output_tokens = 12;
+        if (n == 0) {
+            auto has_tool = [&](const char* name) {
+                for (const auto& t : req.tools) {
+                    if (t.name == name) return true;
+                }
+                return false;
+            };
+            CHECK(has_tool("memory"));
+            CHECK(has_tool("todo"));
+            CHECK(has_tool("schedule"));
+            CHECK(has_tool("lesson"));
+            CHECK(has_tool("artifact"));
+
+            ToolCall tc_mem;
+            tc_mem.id = "c_mem";
+            tc_mem.name = "memory";
+            tc_mem.arguments = R"({"action":"create","type":"project","title":"API Parity","content":"Native v2 domain tools live."})";
+
+            ToolCall tc_todo;
+            tc_todo.id = "c_todo";
+            tc_todo.name = "todo";
+            tc_todo.arguments = R"({"action":"add","subject":"Verify REST visibility"})";
+
+            ToolCall tc_art;
+            tc_art.id = "c_art";
+            tc_art.name = "artifact";
+            tc_art.arguments = R"({"action":"put","path":"notes/plan.md","content":"# v2 Plan\n"})";
+
+            r.tool_calls = {tc_mem, tc_todo, tc_art};
+            return r;
+        }
+        r.content = "Saved memory, todo, and artifact.";
+        if (cb && *cb) (*cb)(r.content);
+        return r;
+    });
+
+    auto agent_resp = http_request(h.port(), "POST", "/v1/agents", h.token(), R"({
+        "version": 2,
+        "id": "ops",
+        "description": "Ops planner",
+        "model": "openai/gpt-4o",
+        "tools": ["memory", "todo", "schedule", "lesson", "artifact"]
+    })");
+    REQUIRE(agent_resp.status == 201);
+
+    auto conv_resp = http_request(h.port(), "POST", "/v1/conversations", h.token(), R"({
+        "agent_id": "ops",
+        "title": "Domain Tools Test"
+    })");
+    REQUIRE(conv_resp.status == 201);
+    const int conv_id = json_parse(conv_resp.body)->get_int("id", 0);
+    REQUIRE(conv_id > 0);
+
+    auto turn = http_request(
+        h.port(), "POST",
+        "/v1/conversations/" + std::to_string(conv_id) + "/messages",
+        h.token(), R"({"message":"Record state"})");
+    REQUIRE(turn.status == 200);
+    auto frames = parse_sse(turn.body);
+    const auto* done_ev = find_event(frames, "done");
+    REQUIRE(done_ev != nullptr);
+    CHECK(done_ev->data->get_bool("ok", false) == true);
+
+    // Verify persistence via REST endpoints
+    auto mems = http_request(h.port(), "GET", "/v1/memory/entries", h.token());
+    REQUIRE(mems.status == 200);
+    CHECK(mems.body.find("API Parity") != std::string::npos);
+
+    auto todos = http_request(h.port(), "GET", "/v1/todos", h.token());
+    REQUIRE(todos.status == 200);
+    CHECK(todos.body.find("Verify REST visibility") != std::string::npos);
+
+    auto arts = http_request(
+        h.port(), "GET",
+        "/v1/conversations/" + std::to_string(conv_id) + "/artifacts",
+        h.token());
+    REQUIRE(arts.status == 200);
+    CHECK(arts.body.find("notes/plan.md") != std::string::npos);
+}

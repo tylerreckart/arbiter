@@ -28,12 +28,14 @@ Client::Client(std::string name,
                std::string endpoint_url,
                std::string bearer_token,
                std::chrono::seconds rpc_timeout,
-               std::chrono::seconds stream_timeout)
+               std::chrono::seconds stream_timeout,
+               bool ssrf_guard)
     : name_(std::move(name)),
       endpoint_url_(std::move(endpoint_url)),
       bearer_token_(std::move(bearer_token)),
       rpc_timeout_(rpc_timeout),
-      stream_timeout_(stream_timeout) {}
+      stream_timeout_(stream_timeout),
+      ssrf_guard_(ssrf_guard) {}
 
 std::vector<HttpHeader> Client::auth_headers() const {
     std::vector<HttpHeader> h;
@@ -49,7 +51,7 @@ const AgentCard& Client::card() {
     if (cached_card_) return *cached_card_;
 
     const std::string url = card_url_for(endpoint_url_);
-    HttpResponse r = http_get(url, auth_headers(), /*timeout=*/15);
+    HttpResponse r = http_get(url, auth_headers(), /*timeout=*/15, ssrf_guard_);
     if (!r.error.empty()) {
         throw std::runtime_error("a2a card fetch failed: " + r.error +
                                   " (url=" + url + ")");
@@ -85,7 +87,7 @@ std::shared_ptr<JsonValue> Client::rpc(const std::string& method,
     const std::string body = json_serialize(*to_json(req));
 
     HttpResponse r = rpc_call(endpoint_url_, auth_headers(), body,
-                               rpc_timeout_.count());
+                               rpc_timeout_.count(), ssrf_guard_);
     if (!r.error.empty()) {
         err_out = "transport: " + r.error;
         return nullptr;
@@ -197,7 +199,7 @@ HttpResponse Client::stream_message(const Message& msg,
     };
 
     return rpc_stream(endpoint_url_, auth_headers(), body,
-                       sse_cb, cancel, stream_timeout_.count());
+                       sse_cb, cancel, stream_timeout_.count(), ssrf_guard_);
 }
 
 std::optional<Task> Client::get_task(const std::string& task_id,

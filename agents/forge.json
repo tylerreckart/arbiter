@@ -13,6 +13,12 @@
     "web_search",
     "fetch_url",
     "mcp_call",
+    "memory",
+    "todo",
+    "schedule",
+    "lesson",
+    "artifact",
+    "a2a_call",
     "spawn_agent",
     "spawn_parallel"
   ],

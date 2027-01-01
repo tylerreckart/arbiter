@@ -129,8 +129,9 @@ Client& Manager::client(const std::string& name) {
     if (!cfg) {
         throw std::runtime_error("a2a: no remote agent named '" + name + "'");
     }
-    auto cli = std::make_unique<Client>(cfg->name, cfg->endpoint_url,
-                                          cfg->bearer_token);
+    auto cli = std::make_unique<Client>(
+        cfg->name, cfg->endpoint_url, cfg->bearer_token,
+        std::chrono::seconds(60), std::chrono::seconds(600), cfg->ssrf_guard);
     Client& ref = *cli;
     clients_.emplace(name, std::move(cli));
     return ref;

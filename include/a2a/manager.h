@@ -28,6 +28,7 @@ struct RemoteAgentConfig {
     std::string name;
     std::string endpoint_url;
     std::string bearer_token;
+    bool        ssrf_guard = true;  // always true for load_registry(); tests may disable for loopback mocks
 };
 
 // Read a registry JSON file at `path`.  Shape:

@@ -2,6 +2,7 @@
 
 #include "cli.h"
 #include "core/cli_runner.h"
+#include "core/domain_tools.h"
 #include "cli_helpers.h"
 #include "api_server.h"
 #include "logger.h"
@@ -475,6 +476,43 @@ void cmd_oneshot(const std::string& agent_id, const std::string& msg,
     opts.mcp_invoker = make_mcp_invoker(cli_api_opts, [verbose](const std::string& err) {
         if (verbose) std::cerr << "[mcp] " << err << "\n";
     });
+
+    // Wire native v2 domain tools (memory, todo, schedule, lesson, artifact,
+    // a2a_call) when a local primary tenant or A2A registry is available.
+    std::unique_ptr<TenantStore> oneshot_store;
+    int64_t oneshot_tenant_id = 0;
+    {
+        const std::string db_path = dir + "/tenants.db";
+        std::error_code ec;
+        if (std::filesystem::exists(db_path, ec)) {
+            try {
+                oneshot_store = std::make_unique<TenantStore>();
+                oneshot_store->open(db_path);
+                if (auto primary = resolve_primary_tenant(oneshot_store->list_tenants())) {
+                    oneshot_tenant_id = primary->id;
+                }
+            } catch (const std::exception& e) {
+                if (verbose) std::cerr << "[store] " << e.what() << "\n";
+                oneshot_store.reset();
+            }
+        }
+    }
+    auto oneshot_a2a = core::load_a2a_manager(
+        cli_api_opts.a2a_agents_path,
+        [verbose](const std::string& err) {
+            if (verbose) std::cerr << "[a2a] " << err << "\n";
+        });
+    if ((oneshot_store && oneshot_tenant_id > 0) || oneshot_a2a) {
+        TenantStore* store_ptr = oneshot_store.get();
+        opts.register_extra_tools = [store_ptr, oneshot_tenant_id, oneshot_a2a](
+                                        core::ToolRegistry& reg) {
+            core::DomainToolsConfig dcfg;
+            dcfg.tenants = store_ptr;
+            dcfg.tenant_id = oneshot_tenant_id;
+            dcfg.a2a_manager = oneshot_a2a;
+            core::register_domain_tools(reg, dcfg);
+        };
+    }
 
     bool streamed_any = false;
     auto on_delta = [&](const std::string& chunk) {

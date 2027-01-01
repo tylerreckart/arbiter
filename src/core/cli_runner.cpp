@@ -65,6 +65,9 @@ TurnResult run_oneshot_v2(ApiClient& client,
     bcfg.mcp_invoker = opts.mcp_invoker;
     bcfg.confirm = opts.confirm;
     register_builtin_tools(reg, bcfg);
+    if (opts.register_extra_tools) {
+        opts.register_extra_tools(reg);
+    }
 
     IntentRouteConfig rcfg = intent_route_config_from_env();
     JitConfig jcfg;

@@ -39,7 +39,8 @@ public:
            std::string endpoint_url,
            std::string bearer_token,
            std::chrono::seconds rpc_timeout    = std::chrono::seconds(60),
-           std::chrono::seconds stream_timeout = std::chrono::seconds(600));
+           std::chrono::seconds stream_timeout = std::chrono::seconds(600),
+           bool ssrf_guard                     = true);
 
     const std::string& name()         const { return name_; }
     const std::string& endpoint_url() const { return endpoint_url_; }
@@ -91,6 +92,7 @@ private:
     std::string                  bearer_token_;
     std::chrono::seconds         rpc_timeout_;
     std::chrono::seconds         stream_timeout_;
+    bool                         ssrf_guard_ = true;
 
     mutable std::mutex           card_mu_;
     std::optional<AgentCard>     cached_card_;
