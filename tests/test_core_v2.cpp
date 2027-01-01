@@ -12,7 +12,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -753,51 +752,55 @@ TEST_CASE("ToolRegistry::is_concurrent_safe respects static flags, predicates, a
 TEST_CASE("CoreRuntime runs contiguous read-only tool calls in parallel and serializes mutating barriers") {
     ToolRegistry reg;
 
-    std::mutex mu;
-    std::condition_variable cv;
-    int active_reads = 0;
-    int max_concurrent_reads = 0;
-    int wave1_arrived = 0;
-    int wave2_arrived = 0;
-    bool mut_ran_alone = false;
-    bool wave2_started_after_mut = false;
+    std::atomic<int> active_reads{0};
+    std::atomic<int> max_concurrent_reads{0};
+    std::atomic<int> wave1_arrived{0};
+    std::atomic<int> wave2_arrived{0};
+    std::atomic<bool> mut_ran_alone{false};
+    std::atomic<bool> wave2_started_after_mut{false};
     std::atomic<bool> mut_finished{false};
+
+    auto record_max = [&](int cur) {
+        int prev = max_concurrent_reads.load(std::memory_order_relaxed);
+        while (cur > prev &&
+               !max_concurrent_reads.compare_exchange_weak(
+                   prev, cur, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        }
+    };
 
     reg.register_tool(
         ToolDefinition{"par_read", "parallel read", R"({"type":"object"})"},
         [&](const JsonValue& args, const ToolContext&) -> ToolResult {
             const int wave = args.get_int("wave", 1);
             const std::string tag = args.get_string("tag");
-            {
-                std::unique_lock<std::mutex> lk(mu);
-                ++active_reads;
-                if (active_reads > max_concurrent_reads) {
-                    max_concurrent_reads = active_reads;
+            const int cur = active_reads.fetch_add(1, std::memory_order_acq_rel) + 1;
+            record_max(cur);
+
+            if (wave == 1) {
+                wave1_arrived.fetch_add(1, std::memory_order_acq_rel);
+                for (int i = 0; i < 400 &&
+                                wave1_arrived.load(std::memory_order_acquire) < 2;
+                     ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
-                if (wave == 1) {
-                    ++wave1_arrived;
-                    cv.notify_all();
-                    cv.wait_for(lk, std::chrono::seconds(2),
-                                [&] { return wave1_arrived >= 2; });
-                } else {
-                    if (mut_finished.load(std::memory_order_acquire)) {
-                        wave2_started_after_mut = true;
-                    }
-                    ++wave2_arrived;
-                    cv.notify_all();
-                    cv.wait_for(lk, std::chrono::seconds(2),
-                                [&] { return wave2_arrived >= 2; });
+            } else {
+                if (mut_finished.load(std::memory_order_acquire)) {
+                    wave2_started_after_mut.store(true, std::memory_order_release);
+                }
+                wave2_arrived.fetch_add(1, std::memory_order_acq_rel);
+                for (int i = 0; i < 400 &&
+                                wave2_arrived.load(std::memory_order_acquire) < 2;
+                     ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 }
             }
+
             // Deliberately let the first item finish slightly later to verify
             // history & ToolEnd events preserve call order rather than completion order.
             if (tag == "r0") {
                 std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                --active_reads;
-            }
+            active_reads.fetch_sub(1, std::memory_order_acq_rel);
             return {true, "out:" + tag, {}};
         },
         ToolOptions{true, {}});
@@ -805,10 +808,11 @@ TEST_CASE("CoreRuntime runs contiguous read-only tool calls in parallel and seri
     reg.register_tool(
         ToolDefinition{"mut_barrier", "mutating barrier", R"({"type":"object"})"},
         [&](const JsonValue&, const ToolContext&) -> ToolResult {
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                mut_ran_alone = (active_reads == 0 && wave1_arrived == 2 && wave2_arrived == 0);
-            }
+            const bool alone =
+                (active_reads.load(std::memory_order_acquire) == 0 &&
+                 wave1_arrived.load(std::memory_order_acquire) == 2 &&
+                 wave2_arrived.load(std::memory_order_acquire) == 0);
+            mut_ran_alone.store(alone, std::memory_order_release);
             mut_finished.store(true, std::memory_order_release);
             return {true, "out:mut", {}};
         });
