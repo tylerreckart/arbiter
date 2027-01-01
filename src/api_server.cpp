@@ -7520,22 +7520,29 @@ void ApiServer::stop() {
         }
     }
 
-    const int initial = active_connections_.load(std::memory_order_acquire);
-    if (initial > 0) {
-        Logger::global().info("drain_started", {
-            {"in_flight",   std::to_string(initial)},
-            {"deadline_s",  std::to_string(drain_seconds)},
-        });
-    }
-    if (drain_seconds > 0 && initial > 0) {
+    // Hold drain_mu_ across the initial check and wait so we cannot observe
+    // active_connections_ == 0 and destroy drain_mu_/drain_cv_ in ~ApiServer()
+    // while the last worker thread is still calling drain_cv_.notify_all().
+    int initial = 0;
+    int leftover = 0;
+    {
         std::unique_lock<std::mutex> lk(drain_mu_);
-        // Use system_clock wait_until (pthread_cond_timedwait) for GCC 11 libtsan.
-        drain_cv_.wait_until(lk,
-            std::chrono::system_clock::now() + std::chrono::seconds(drain_seconds),
-            [this]{ return active_connections_.load(
-                        std::memory_order_acquire) == 0; });
+        initial = active_connections_.load(std::memory_order_acquire);
+        if (initial > 0) {
+            Logger::global().info("drain_started", {
+                {"in_flight",   std::to_string(initial)},
+                {"deadline_s",  std::to_string(drain_seconds)},
+            });
+        }
+        if (drain_seconds > 0 && initial > 0) {
+            // Use system_clock wait_until (pthread_cond_timedwait) for GCC 11 libtsan.
+            drain_cv_.wait_until(lk,
+                std::chrono::system_clock::now() + std::chrono::seconds(drain_seconds),
+                [this]{ return active_connections_.load(
+                            std::memory_order_acquire) == 0; });
+        }
+        leftover = active_connections_.load(std::memory_order_acquire);
     }
-    const int leftover = active_connections_.load(std::memory_order_acquire);
     if (leftover > 0) {
         Logger::global().warn("drain_timeout",
             {{"leftover", std::to_string(leftover)}});
@@ -7594,9 +7601,11 @@ void ApiServer::accept_loop() {
             try { handle_connection(client); }
             catch (...) { /* drop — client socket will be closed below */ }
             ::close(client);
-            if (active_connections_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            {
                 std::lock_guard<std::mutex> lk(drain_mu_);
-                drain_cv_.notify_all();
+                if (active_connections_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    drain_cv_.notify_all();
+                }
             }
         }).detach();
     }

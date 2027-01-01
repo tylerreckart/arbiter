@@ -94,7 +94,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runs_on:   macos-14         # Apple Silicon — only macOS slice we ship
+          - runs_on:   macos-15         # Apple Silicon — only macOS slice we ship
             os_slug:   macos
             arch_slug: arm64
           - runs_on:   ubuntu-22.04     # glibc 2.35 — broad Linux compat
