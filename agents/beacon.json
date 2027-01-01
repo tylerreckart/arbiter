@@ -7,9 +7,13 @@
   "tools": [
     "read_file",
     "write_file",
+    "edit_file",
     "list_files",
+    "glob",
+    "grep",
     "web_search",
     "fetch_url",
+    "browse",
     "mcp_call",
     "memory",
     "todo",
