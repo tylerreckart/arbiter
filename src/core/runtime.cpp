@@ -1,0 +1,741 @@
+#include "core/runtime.h"
+
+#include "embed_route.h"
+
+#include <algorithm>
+#include <atomic>
+#include <exception>
+#include <mutex>
+#include <optional>
+#include <sstream>
+#include <thread>
+#include <unordered_set>
+
+namespace arbiter::core {
+
+namespace {
+
+// Thread-local view of the active TurnOptions so nested native delegation
+// tools (spawn_agent / spawn_parallel) inherit cancellation and event sinks.
+thread_local const TurnOptions* tl_active_opts = nullptr;
+
+struct ActiveOptsGuard {
+    const TurnOptions* prev = nullptr;
+    explicit ActiveOptsGuard(const TurnOptions* cur) : prev(tl_active_opts) {
+        tl_active_opts = cur;
+    }
+    ~ActiveOptsGuard() { tl_active_opts = prev; }
+    ActiveOptsGuard(const ActiveOptsGuard&) = delete;
+    ActiveOptsGuard& operator=(const ActiveOptsGuard&) = delete;
+};
+
+struct TeardownGuard {
+    std::function<void()> fn;
+    ~TeardownGuard() {
+        if (fn) fn();
+    }
+};
+
+bool is_cancelled(const TurnOptions& opts, const ApiClient& client) {
+    if (client.hard_cancelled()) return true;
+    if (opts.cancel && opts.cancel->is_cancelled()) return true;
+    return false;
+}
+
+void emit_event(const TurnOptions& opts, const RuntimeEvent& ev) {
+    if (opts.on_event) opts.on_event(ev);
+}
+
+std::string truncate_preview(const std::string& s, size_t max_chars = 240) {
+    if (s.size() <= max_chars) return s;
+    return s.substr(0, max_chars) + "...";
+}
+
+std::vector<std::string> parse_string_list(const JsonValue& obj, const char* key) {
+    std::vector<std::string> out;
+    auto v = obj.get(key);
+    if (!v || !v->is_array()) return out;
+    for (const auto& item : v->as_array()) {
+        if (item && item->is_string() && !item->as_string().empty()) {
+            out.push_back(item->as_string());
+        }
+    }
+    return out;
+}
+
+std::atomic<uint64_t> g_jit_seq{1};
+
+std::string next_jit_id(const std::string& prefix) {
+    return prefix + "-" + std::to_string(g_jit_seq.fetch_add(1, std::memory_order_relaxed));
+}
+
+} // namespace
+
+CoreRuntime::CoreRuntime(ApiClient& client,
+                         ToolRegistry registry,
+                         JitConfig jit_cfg,
+                         IntentConfig intent_cfg,
+                         IntentRouteConfig route_cfg)
+    : client_(client),
+      registry_(std::move(registry)),
+      jit_cfg_(std::move(jit_cfg)),
+      intent_cfg_(std::move(intent_cfg)),
+      route_cfg_(std::move(route_cfg)) {
+    if (intent_cfg_.mode == "off") {
+        intent_cfg_.mode = "heuristic";
+    }
+    register_jit_delegation_tools();
+}
+
+void CoreRuntime::register_profile(AgentSpec spec) {
+    if (spec.id.empty()) return;
+    if (profiles_.find(spec.id) == profiles_.end()) {
+        profile_order_.push_back(spec.id);
+    }
+    std::string key = spec.id;
+    profiles_[key] = std::move(spec);
+}
+
+const AgentSpec* CoreRuntime::find_profile(const std::string& id) const {
+    auto it = profiles_.find(id);
+    return it == profiles_.end() ? nullptr : &it->second;
+}
+
+std::vector<AgentSpec> CoreRuntime::profiles() const {
+    std::vector<AgentSpec> out;
+    out.reserve(profile_order_.size());
+    for (const auto& id : profile_order_) {
+        auto it = profiles_.find(id);
+        if (it != profiles_.end()) out.push_back(it->second);
+    }
+    return out;
+}
+
+void CoreRuntime::register_jit_delegation_tools() {
+    if (!registry_.has("spawn_agent")) {
+        registry_.register_tool(
+            ToolDefinition{
+                "spawn_agent",
+                "Spawn an ephemeral JIT sub-agent with a scoped subset of your tools to complete a focused subtask.",
+                R"({"type":"object","properties":{"task":{"type":"string","description":"Concrete subtask for the ephemeral sub-agent"},"tools":{"type":"array","items":{"type":"string"},"description":"Optional subset of your allowed tools to grant the sub-agent"},"model":{"type":"string","description":"Optional model override"},"instructions":{"type":"string","description":"Optional short system instruction for the sub-agent"}},"required":["task"]})",
+            },
+            [this](const JsonValue& args, const ToolContext& ctx) -> ToolResult {
+                const std::string task = args.get_string("task");
+                if (task.empty()) return {false, "ERR: spawn_agent requires 'task'", {}};
+                if (ctx.depth + 1 > jit_cfg_.max_depth) {
+                    return {false, "ERR: max JIT spawn depth (" +
+                                   std::to_string(jit_cfg_.max_depth) + ") exceeded", {}};
+                }
+
+                const auto requested = parse_string_list(args, "tools");
+                const bool allow_child_spawn = (ctx.depth + 1 < jit_cfg_.max_depth);
+
+                AgentSpec child;
+                child.id = next_jit_id("jit");
+                child.description = "Ephemeral JIT child of " + ctx.agent_id;
+                child.model = args.get_string("model");
+                if (child.model.empty()) {
+                    child.model = !jit_cfg_.default_model.empty()
+                        ? jit_cfg_.default_model
+                        : jit_cfg_.strong_model;
+                }
+                child.instructions = args.get_string("instructions");
+                child.tools = attenuate_tools(
+                    ctx.caller_tools, requested, registry_.names(), allow_child_spawn);
+                child.max_tokens = jit_cfg_.max_tokens;
+                child.max_turns = jit_cfg_.max_turns;
+                child.temperature = jit_cfg_.temperature;
+
+                TurnOptions child_opts;
+                if (tl_active_opts) {
+                    child_opts = *tl_active_opts;
+                    child_opts.on_text_delta = nullptr;  // don't interleave child prose on parent stream
+                    child_opts.stream = false;
+                }
+                child_opts.workspace_root = ctx.workspace_root;
+                child_opts.depth = ctx.depth + 1;
+                if (!child_opts.confirm) child_opts.confirm = ctx.confirm;
+
+                TurnResult res = run_ephemeral(child, task, child_opts);
+                if (!res.ok) {
+                    return {false, "ERR: sub-agent failed: " + res.error, {}};
+                }
+                return {true, res.content, {}};
+            });
+    }
+
+    if (!registry_.has("spawn_parallel")) {
+        registry_.register_tool(
+            ToolDefinition{
+                "spawn_parallel",
+                "Spawn multiple ephemeral JIT sub-agents concurrently to work on independent subtasks.",
+                R"({"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"task":{"type":"string"},"tools":{"type":"array","items":{"type":"string"}},"model":{"type":"string"},"instructions":{"type":"string"}},"required":["task"]}}},"required":["tasks"]})",
+            },
+            [this](const JsonValue& args, const ToolContext& ctx) -> ToolResult {
+                auto arr = args.get("tasks");
+                if (!arr || !arr->is_array() || arr->as_array().empty()) {
+                    return {false, "ERR: spawn_parallel requires non-empty 'tasks' array", {}};
+                }
+                if (ctx.depth + 1 > jit_cfg_.max_depth) {
+                    return {false, "ERR: max JIT spawn depth (" +
+                                   std::to_string(jit_cfg_.max_depth) + ") exceeded", {}};
+                }
+                const auto& items = arr->as_array();
+                if (static_cast<int>(items.size()) > jit_cfg_.max_parallel) {
+                    return {false, "ERR: spawn_parallel capped at " +
+                                   std::to_string(jit_cfg_.max_parallel) + " tasks", {}};
+                }
+
+                const bool allow_child_spawn = (ctx.depth + 1 < jit_cfg_.max_depth);
+                std::vector<std::pair<AgentSpec, std::string>> batch;
+                batch.reserve(items.size());
+                for (const auto& item : items) {
+                    if (!item || !item->is_object()) {
+                        return {false, "ERR: each spawn_parallel entry must be an object", {}};
+                    }
+                    const std::string task = item->get_string("task");
+                    if (task.empty()) {
+                        return {false, "ERR: each spawn_parallel entry requires 'task'", {}};
+                    }
+                    AgentSpec child;
+                    child.id = next_jit_id("jit");
+                    child.description = "Parallel JIT child of " + ctx.agent_id;
+                    child.model = item->get_string("model");
+                    if (child.model.empty()) {
+                        child.model = !jit_cfg_.default_model.empty()
+                            ? jit_cfg_.default_model
+                            : jit_cfg_.strong_model;
+                    }
+                    child.instructions = item->get_string("instructions");
+                    child.tools = attenuate_tools(
+                        ctx.caller_tools,
+                        parse_string_list(*item, "tools"),
+                        registry_.names(),
+                        allow_child_spawn);
+                    child.max_tokens = jit_cfg_.max_tokens;
+                    child.max_turns = jit_cfg_.max_turns;
+                    child.temperature = jit_cfg_.temperature;
+                    batch.emplace_back(std::move(child), task);
+                }
+
+                TurnOptions child_opts;
+                if (tl_active_opts) {
+                    child_opts = *tl_active_opts;
+                    child_opts.on_text_delta = nullptr;
+                    child_opts.stream = false;
+                }
+                child_opts.workspace_root = ctx.workspace_root;
+                child_opts.depth = ctx.depth + 1;
+                if (!child_opts.confirm) child_opts.confirm = ctx.confirm;
+
+                auto results = run_parallel(batch, child_opts);
+                auto out_arr = jarr();
+                bool any_ok = false;
+                for (size_t i = 0; i < results.size(); ++i) {
+                    auto entry = jobj();
+                    auto& em = entry->as_object_mut();
+                    em["agent_id"] = jstr(results[i].agent_id);
+                    em["ok"] = jbool(results[i].ok);
+                    em["output"] = jstr(results[i].ok ? results[i].content : results[i].error);
+                    if (results[i].ok) any_ok = true;
+                    out_arr->as_array_mut().push_back(entry);
+                }
+                return {any_ok, json_serialize(*out_arr), {}};
+            });
+    }
+}
+
+TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
+                                 std::vector<Message>& history,
+                                 const std::string& user_message,
+                                 const TurnOptions& opts) {
+    TurnResult out;
+    out.agent_id = spec.id;
+    out.model = !spec.model.empty() ? spec.model : jit_cfg_.default_model;
+
+    if (out.model.empty()) {
+        out.ok = false;
+        out.error = "No model configured for agent '" + spec.id + "'";
+        out.error_type = "config_error";
+        return out;
+    }
+
+    std::optional<RequestCancelScope> cancel_scope;
+    if (opts.cancel) {
+        cancel_scope.emplace(client_, opts.cancel);
+    }
+    ActiveOptsGuard opts_guard(&opts);
+
+    if (is_cancelled(opts, client_)) {
+        out.ok = false;
+        out.error = "request cancelled";
+        out.error_type = "cancelled";
+        return out;
+    }
+
+    Message user_msg;
+    user_msg.role = "user";
+    user_msg.content = user_message;
+    history.push_back(std::move(user_msg));
+
+    const auto tool_defs = registry_.definitions_for(spec.tools);
+    const int max_tool_turns = std::max(1, spec.max_turns);
+    const bool use_stream = opts.stream || static_cast<bool>(opts.on_text_delta);
+
+    for (int turn = 0; turn <= max_tool_turns; ++turn) {
+        if (is_cancelled(opts, client_)) {
+            out.ok = false;
+            out.error = "request cancelled";
+            out.error_type = "cancelled";
+            return out;
+        }
+
+        const bool final_synthesis_only = (turn == max_tool_turns);
+        if (final_synthesis_only) {
+            out.budget_exhausted = true;
+        }
+
+        {
+            RuntimeEvent ev;
+            ev.kind = RuntimeEvent::Kind::TurnStart;
+            ev.agent_id = spec.id;
+            ev.model = out.model;
+            ev.turn = turn;
+            ev.depth = opts.depth;
+            emit_event(opts, ev);
+        }
+
+        ApiRequest req;
+        req.model = out.model;
+        req.system_prompt = spec.instructions;
+        req.messages = history;
+        req.max_tokens = spec.max_tokens;
+        req.temperature = spec.temperature;
+        if (!final_synthesis_only && !tool_defs.empty()) {
+            req.tools = tool_defs;
+            req.tool_choice = "auto";
+        }
+
+        ApiResponse resp;
+        if (use_stream) {
+            resp = client_.stream(req, [&](const std::string& delta) {
+                if (opts.on_text_delta) opts.on_text_delta(delta);
+                if (opts.on_event) {
+                    RuntimeEvent tev;
+                    tev.kind = RuntimeEvent::Kind::TextDelta;
+                    tev.agent_id = spec.id;
+                    tev.model = out.model;
+                    tev.text = delta;
+                    tev.turn = turn;
+                    tev.depth = opts.depth;
+                    opts.on_event(tev);
+                }
+            });
+        } else {
+            resp = client_.complete(req);
+        }
+
+        out.turns_used++;
+        out.input_tokens += resp.input_tokens;
+        out.output_tokens += resp.output_tokens;
+        if (resp.has_cost) {
+            out.has_cost = true;
+            out.cost_usd += resp.cost_usd;
+        }
+        if (!resp.reasoning.empty()) {
+            if (!out.thinking.empty()) out.thinking += "\n";
+            out.thinking += resp.reasoning;
+            RuntimeEvent rev;
+            rev.kind = RuntimeEvent::Kind::ThinkingDelta;
+            rev.agent_id = spec.id;
+            rev.model = out.model;
+            rev.text = resp.reasoning;
+            rev.turn = turn;
+            rev.depth = opts.depth;
+            emit_event(opts, rev);
+        }
+
+        if (!resp.ok) {
+            out.ok = false;
+            out.error = resp.error;
+            out.error_type = resp.error_type;
+            RuntimeEvent ev;
+            ev.kind = RuntimeEvent::Kind::TurnEnd;
+            ev.agent_id = spec.id;
+            ev.model = out.model;
+            ev.ok = false;
+            ev.text = resp.error;
+            ev.turn = turn;
+            ev.depth = opts.depth;
+            emit_event(opts, ev);
+            return out;
+        }
+
+        Message asst;
+        asst.role = "assistant";
+        asst.content = resp.content;
+        asst.thinking = resp.reasoning;
+        asst.tool_calls = resp.tool_calls;
+        history.push_back(std::move(asst));
+
+        {
+            RuntimeEvent ev;
+            ev.kind = RuntimeEvent::Kind::TurnEnd;
+            ev.agent_id = spec.id;
+            ev.model = out.model;
+            ev.ok = true;
+            ev.text = resp.content;
+            ev.turn = turn;
+            ev.depth = opts.depth;
+            emit_event(opts, ev);
+        }
+
+        if (resp.tool_calls.empty() || final_synthesis_only) {
+            out.ok = true;
+            out.content = resp.content;
+            return out;
+        }
+
+        ToolContext tctx;
+        tctx.agent_id = spec.id;
+        tctx.workspace_root = opts.workspace_root;
+        tctx.depth = opts.depth;
+        tctx.caller_tools = spec.tools;
+        tctx.cancel = opts.cancel ? opts.cancel->cancel_flag() : nullptr;
+        tctx.confirm = opts.confirm;
+
+        std::vector<ContentPart> extra_attachments;
+        for (const auto& tc : resp.tool_calls) {
+            if (is_cancelled(opts, client_)) {
+                out.ok = false;
+                out.error = "request cancelled";
+                out.error_type = "cancelled";
+                return out;
+            }
+
+            {
+                RuntimeEvent ev;
+                ev.kind = RuntimeEvent::Kind::ToolStart;
+                ev.agent_id = spec.id;
+                ev.model = out.model;
+                ev.tool_call_id = tc.id;
+                ev.tool_name = tc.name;
+                ev.tool_args = tc.arguments;
+                ev.turn = turn;
+                ev.depth = opts.depth;
+                emit_event(opts, ev);
+            }
+
+            ToolResult tres = registry_.invoke(tc, spec.tools, tctx);
+            out.tool_calls_executed++;
+
+            {
+                RuntimeEvent ev;
+                ev.kind = RuntimeEvent::Kind::ToolEnd;
+                ev.agent_id = spec.id;
+                ev.model = out.model;
+                ev.tool_call_id = tc.id;
+                ev.tool_name = tc.name;
+                ev.tool_args = tc.arguments;
+                ev.ok = tres.ok;
+                ev.text = truncate_preview(tres.output);
+                ev.turn = turn;
+                ev.depth = opts.depth;
+                emit_event(opts, ev);
+            }
+
+            Message tmsg;
+            tmsg.role = "tool";
+            tmsg.tool_call_id = tc.id;
+            tmsg.tool_name = tc.name;
+            tmsg.tool_is_error = !tres.ok;
+            tmsg.content = std::move(tres.output);
+            history.push_back(std::move(tmsg));
+
+            for (auto& att : tres.attachments) {
+                extra_attachments.push_back(std::move(att));
+            }
+        }
+
+        if (!extra_attachments.empty()) {
+            Message att_msg;
+            att_msg.role = "user";
+            ContentPart lead;
+            lead.kind = ContentPart::TEXT;
+            lead.text = "Tool attachments:";
+            att_msg.parts.push_back(std::move(lead));
+            for (auto& att : extra_attachments) {
+                att_msg.parts.push_back(std::move(att));
+            }
+            history.push_back(std::move(att_msg));
+        }
+    }
+
+    out.ok = false;
+    out.error = "Tool loop terminated unexpectedly";
+    out.error_type = "internal_error";
+    return out;
+}
+
+TurnResult CoreRuntime::run_ephemeral(const AgentSpec& spec,
+                                      const std::string& task,
+                                      const TurnOptions& opts) {
+    const std::string model = !spec.model.empty() ? spec.model : jit_cfg_.default_model;
+    {
+        RuntimeEvent ev;
+        ev.kind = RuntimeEvent::Kind::AgentSpawned;
+        ev.agent_id = spec.id;
+        ev.model = model;
+        ev.depth = opts.depth;
+        emit_event(opts, ev);
+    }
+
+    bool teardown_ok = false;
+    std::string teardown_note;
+    TeardownGuard guard{[&] {
+        RuntimeEvent ev;
+        ev.kind = RuntimeEvent::Kind::AgentTeardown;
+        ev.agent_id = spec.id;
+        ev.model = model;
+        ev.ok = teardown_ok;
+        ev.text = teardown_note;
+        ev.depth = opts.depth;
+        emit_event(opts, ev);
+    }};
+
+    std::vector<Message> ephemeral_history;
+    TurnResult res = run_turn(spec, ephemeral_history, task, opts);
+    teardown_ok = res.ok;
+    teardown_note = res.ok ? "" : res.error;
+    return res;
+}
+
+std::vector<TurnResult> CoreRuntime::run_parallel(
+    const std::vector<std::pair<AgentSpec, std::string>>& tasks,
+    const TurnOptions& opts) {
+    std::vector<TurnResult> results(tasks.size());
+    if (tasks.empty()) return results;
+
+    if (static_cast<int>(tasks.size()) > jit_cfg_.max_parallel) {
+        for (size_t i = 0; i < tasks.size(); ++i) {
+            results[i].ok = false;
+            results[i].agent_id = tasks[i].first.id;
+            results[i].error = "parallel batch exceeds max_parallel (" +
+                               std::to_string(jit_cfg_.max_parallel) + ")";
+            results[i].error_type = "limit_exceeded";
+        }
+        return results;
+    }
+
+    // Serialize event callbacks across worker threads so callers do not need
+    // their own mutex inside opts.on_event.
+    std::mutex event_mu;
+    TurnOptions shared_opts = opts;
+    shared_opts.stream = false;
+    shared_opts.on_text_delta = nullptr;
+    if (opts.on_event) {
+        shared_opts.on_event = [&event_mu, cb = opts.on_event](const RuntimeEvent& ev) {
+            std::lock_guard<std::mutex> lk(event_mu);
+            cb(ev);
+        };
+    }
+
+    std::vector<std::thread> threads;
+    threads.reserve(tasks.size());
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        threads.emplace_back([this, &tasks, &results, &shared_opts, i]() {
+            results[i] = run_ephemeral(tasks[i].first, tasks[i].second, shared_opts);
+        });
+    }
+    for (auto& t : threads) {
+        if (t.joinable()) t.join();
+    }
+    return results;
+}
+
+std::vector<IntentRosterEntry> CoreRuntime::build_roster() const {
+    if (profiles_.empty()) {
+        return default_jit_intent_roster();
+    }
+    std::vector<IntentRosterEntry> roster;
+    roster.reserve(profile_order_.size());
+    for (const auto& id : profile_order_) {
+        auto it = profiles_.find(id);
+        if (it != profiles_.end()) roster.push_back(to_roster_entry(it->second));
+    }
+    return roster;
+}
+
+IntentRouteOutcome CoreRuntime::route(const std::string& text,
+                                      const std::string& requested_agent,
+                                      bool fresh_ingress) {
+    IntentInput in;
+    in.text = text;
+    in.requested_agent = requested_agent;
+    in.roster = build_roster();
+
+    // Resolve embedder: explicit test/custom seam, or process-wide bge-small
+    // router when opted in and ready.
+    EmbedDecideFn embed = embed_router_;
+    if (!embed && use_process_embed_router_ && EmbeddingRouter::instance().ready()) {
+        const double temp = route_cfg_.embed_temperature;
+        embed = [temp](const DecisionRequest& req) {
+            return EmbeddingRouter::instance().decide(req, temp);
+        };
+    }
+
+    if (embed || route_cfg_.live || luna_router_) {
+        auto outcome = route_intent_live(
+            in, intent_cfg_, route_cfg_, route_cache_,
+            luna_router_, /*context_load=*/{}, embed);
+        if (!fresh_ingress) {
+            outcome.intent.target_agent.clear();
+        }
+        return outcome;
+    }
+
+    IntentRouteOutcome outcome;
+    outcome.intent = resolve_intent(in, intent_cfg_, intent_llm_);
+    outcome.timings.tier = outcome.intent.source.empty() ? "fallback" : outcome.intent.source;
+    if (!fresh_ingress) {
+        outcome.intent.target_agent.clear();
+    }
+    return outcome;
+}
+
+TurnResult CoreRuntime::dispatch(const std::string& message,
+                                 std::vector<Message>* history,
+                                 const std::string& requested_agent,
+                                 const TurnOptions& opts) {
+    const bool fresh_ingress = (history == nullptr || history->empty());
+    IntentRouteOutcome routed = route(message, requested_agent, fresh_ingress);
+
+    {
+        RuntimeEvent ev;
+        ev.kind = RuntimeEvent::Kind::IntentRouted;
+        ev.agent_id = routed.intent.target_agent;
+        ev.intent = routed.intent;
+        ev.depth = opts.depth;
+        emit_event(opts, ev);
+    }
+
+    // 1. Explicit registered profile.
+    // 2. Routed registered profile.
+    // 3. Synthesized ephemeral JIT AgentSpec (zero static catalog required).
+    AgentSpec spec;
+    const AgentSpec* picked = nullptr;
+    if (!requested_agent.empty()) {
+        picked = find_profile(requested_agent);
+    }
+    if (!picked && !routed.intent.target_agent.empty()) {
+        picked = find_profile(routed.intent.target_agent);
+    }
+
+    if (picked) {
+        spec = *picked;
+        if (spec.model.empty()) spec.model = jit_cfg_.default_model;
+        if (routed.timings.difficulty_known) {
+            IntentRouteConfig effective = route_cfg_;
+            if (effective.cheap_model.empty()) effective.cheap_model = jit_cfg_.cheap_model;
+            if (effective.strong_model.empty()) effective.strong_model = jit_cfg_.strong_model;
+            std::string chosen = select_executor_model(
+                spec.model, jit_cfg_.strong_model,
+                routed.timings.difficulty, true, effective);
+            if (!chosen.empty()) spec.model = std::move(chosen);
+        }
+    } else {
+        // When routing matched a virtual JIT roster id (e.g. "code", "research",
+        // "ops", "review", "plan"), carry that into intent.kind if unknown so
+        // synthesis scopes the toolset accurately.
+        Intent effective_intent = routed.intent;
+        if ((effective_intent.kind.empty() || effective_intent.kind == "unknown") &&
+            !effective_intent.target_agent.empty()) {
+            effective_intent.kind = effective_intent.target_agent;
+        }
+        spec = synthesize_for_intent(
+            effective_intent,
+            jit_cfg_,
+            registry_.names(),
+            routed.timings.difficulty,
+            routed.timings.difficulty_known,
+            &route_cfg_);
+    }
+
+    TurnResult res = history
+        ? run_turn(spec, *history, message, opts)
+        : run_ephemeral(spec, message, opts);
+    res.intent = routed.intent;
+    return res;
+}
+
+ReconcileResult CoreRuntime::reconcile(const ReconcileSpec& spec,
+                                       ReconcileHooks hooks,
+                                       const TurnOptions& opts) {
+    if (!hooks.agent_turn && !hooks.implement) {
+        hooks.agent_turn = [this, opts](const ReconcileAgentCover& cover,
+                                        const StateContract& contract,
+                                        const std::string& workspace_root,
+                                        std::atomic<bool>* cancel) -> ReconcileAgentTurn {
+            ReconcileAgentTurn turn;
+            turn.agent_id = cover.agent_id;
+            turn.clone_id = cover.clone_id;
+
+            AgentSpec worker;
+            if (const AgentSpec* prof = find_profile(cover.agent_id)) {
+                worker = *prof;
+                worker.id = cover.clone_id.empty() ? prof->id : cover.clone_id;
+                if (worker.model.empty()) worker.model = jit_cfg_.default_model;
+            } else {
+                std::unordered_set<std::string> wanted(
+                    cover.clause_ids.begin(), cover.clause_ids.end());
+                std::vector<StateClause> slice;
+                for (const auto& c : contract.clauses) {
+                    if (wanted.count(c.id)) slice.push_back(c);
+                }
+                worker = synthesize_for_clauses(
+                    slice, cover.clone_id, jit_cfg_, registry_.names());
+            }
+
+            TurnOptions child_opts = opts;
+            child_opts.workspace_root = workspace_root;
+            child_opts.stream = false;
+            child_opts.on_text_delta = nullptr;
+            if (cancel && cancel->load(std::memory_order_acquire)) {
+                turn.ok = false;
+                turn.note = "cancelled";
+                return turn;
+            }
+            // Bridge reconcile's raw atomic<bool>* cancel flag if no CancelToken
+            // was supplied by the caller.
+            if (cancel && !child_opts.cancel) {
+                child_opts.cancel = std::make_shared<CancelToken>();
+            }
+            std::atomic<bool> stop_watch{false};
+            std::thread watcher;
+            if (cancel && child_opts.cancel) {
+                watcher = std::thread([cancel, tok = child_opts.cancel, &stop_watch]() {
+                    while (!stop_watch.load(std::memory_order_acquire)) {
+                        if (cancel->load(std::memory_order_acquire)) {
+                            tok->request_cancel();
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                });
+            }
+
+            TurnResult res = run_ephemeral(worker, cover.prompt, child_opts);
+
+            stop_watch.store(true, std::memory_order_release);
+            if (watcher.joinable()) watcher.join();
+
+            turn.ok = res.ok;
+            turn.note = res.ok ? res.content : res.error;
+            return turn;
+        };
+    }
+
+    return arbiter::run_reconcile(spec, hooks);
+}
+
+} // namespace arbiter::core

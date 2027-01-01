@@ -621,6 +621,35 @@ static int conn_recv(arbiter::ApiClient::Conn& c, char* data, int n) {
 
 // ─── Request body builders ───────────────────────────────────────────────────
 
+namespace {
+
+std::shared_ptr<JsonValue> parse_schema_or_empty(const std::string& schema_json) {
+    if (!schema_json.empty()) {
+        try {
+            auto parsed = json_parse(schema_json);
+            if (parsed && parsed->is_object()) return parsed;
+        } catch (...) {
+        }
+    }
+    auto fallback = jobj();
+    fallback->as_object_mut()["type"] = jstr("object");
+    fallback->as_object_mut()["properties"] = jobj();
+    return fallback;
+}
+
+std::shared_ptr<JsonValue> parse_args_object_or_empty(const std::string& args_json) {
+    if (!args_json.empty()) {
+        try {
+            auto parsed = json_parse(args_json);
+            if (parsed && parsed->is_object()) return parsed;
+        } catch (...) {
+        }
+    }
+    return jobj();
+}
+
+} // namespace
+
 std::string ApiClient::build_body_anthropic(const ApiRequest& req, bool streaming) {
     auto obj = jobj();
     auto& m = obj->as_object_mut();
@@ -643,6 +672,30 @@ std::string ApiClient::build_body_anthropic(const ApiRequest& req, bool streamin
         m["system"] = sys_arr;
     }
 
+    if (!req.tools.empty()) {
+        auto tools_arr = jarr();
+        for (const auto& t : req.tools) {
+            auto to = jobj();
+            auto& tm = to->as_object_mut();
+            tm["name"] = jstr(t.name);
+            if (!t.description.empty()) tm["description"] = jstr(t.description);
+            tm["input_schema"] = parse_schema_or_empty(t.parameters_json);
+            tools_arr->as_array_mut().push_back(to);
+        }
+        m["tools"] = tools_arr;
+        if (!req.tool_choice.empty()) {
+            auto tc = jobj();
+            if (req.tool_choice == "required") {
+                tc->as_object_mut()["type"] = jstr("any");
+            } else if (req.tool_choice == "none") {
+                tc->as_object_mut()["type"] = jstr("none");
+            } else {
+                tc->as_object_mut()["type"] = jstr("auto");
+            }
+            m["tool_choice"] = tc;
+        }
+    }
+
     // Anthropic prompt caching: we put a cache breakpoint on the system block
     // (above) and one on the LAST block of the LAST message.  This makes the
     // entire prompt through that final message a cacheable prefix — the next
@@ -652,19 +705,51 @@ std::string ApiClient::build_body_anthropic(const ApiRequest& req, bool streamin
     // cache_control requires block-form content (the string form doesn't
     // accept the key), so the tail message is always restructured.  Earlier
     // text-only messages stay as plain strings to keep the request body
-    // small; messages with image parts are always restructured into a block
-    // array regardless of position.
+    // small; messages with image parts or tool calls/results are always
+    // restructured into a block array regardless of position.  Consecutive
+    // role=="tool" messages are grouped into a single Anthropic "user"
+    // message holding tool_result blocks.
     auto msgs = jarr();
     const size_t count = req.messages.size();
     for (size_t i = 0; i < count; ++i) {
         const auto& msg = req.messages[i];
+
+        if (msg.role == "tool") {
+            size_t j = i;
+            while (j + 1 < count && req.messages[j + 1].role == "tool") ++j;
+            const bool is_tail = (j + 1 == count);
+            auto mo = jobj();
+            mo->as_object_mut()["role"] = jstr("user");
+            auto arr = jarr();
+            for (size_t k = i; k <= j; ++k) {
+                const auto& tm = req.messages[k];
+                auto block = jobj();
+                auto& bm = block->as_object_mut();
+                bm["type"]        = jstr("tool_result");
+                bm["tool_use_id"] = jstr(tm.tool_call_id);
+                bm["content"]     = jstr(tm.content);
+                if (tm.tool_is_error) bm["is_error"] = jbool(true);
+                if (is_tail && k == j) {
+                    auto cc = jobj();
+                    cc->as_object_mut()["type"] = jstr("ephemeral");
+                    bm["cache_control"] = cc;
+                }
+                arr->as_array_mut().push_back(block);
+            }
+            mo->as_object_mut()["content"] = arr;
+            msgs->as_array_mut().push_back(mo);
+            i = j;
+            continue;
+        }
+
         auto mo = jobj();
         mo->as_object_mut()["role"] = jstr(msg.role);
 
-        const bool is_tail   = (i + 1 == count);
-        const bool has_parts = !msg.parts.empty();
+        const bool is_tail        = (i + 1 == count);
+        const bool has_parts      = !msg.parts.empty();
+        const bool has_tool_calls = (msg.role == "assistant" && !msg.tool_calls.empty());
 
-        if (!has_parts && !is_tail) {
+        if (!has_parts && !has_tool_calls && !is_tail) {
             // Fast path: text-only middle message, emitted as a string.
             mo->as_object_mut()["content"] = jstr(msg.content);
         } else {
@@ -708,17 +793,37 @@ std::string ApiClient::build_body_anthropic(const ApiRequest& req, bool streamin
             };
 
             if (!has_parts) {
-                emit_text(msg.content, /*with_cache=*/is_tail);
+                if (!has_tool_calls || !msg.content.empty()) {
+                    emit_text(msg.content, /*with_cache=*/is_tail && !has_tool_calls);
+                }
             } else {
                 const size_t pcount = msg.parts.size();
                 for (size_t pi = 0; pi < pcount; ++pi) {
-                    const bool last_block = is_tail && (pi + 1 == pcount);
+                    const bool last_block = is_tail && !has_tool_calls && (pi + 1 == pcount);
                     const auto& part = msg.parts[pi];
                     if (part.kind == ContentPart::TEXT) {
                         emit_text(part.text, last_block);
                     } else {
                         emit_image(part, last_block);
                     }
+                }
+            }
+            if (has_tool_calls) {
+                const size_t tcount = msg.tool_calls.size();
+                for (size_t ti = 0; ti < tcount; ++ti) {
+                    const auto& tc = msg.tool_calls[ti];
+                    auto block = jobj();
+                    auto& bm = block->as_object_mut();
+                    bm["type"]  = jstr("tool_use");
+                    bm["id"]    = jstr(tc.id);
+                    bm["name"]  = jstr(tc.name);
+                    bm["input"] = parse_args_object_or_empty(tc.arguments);
+                    if (is_tail && ti + 1 == tcount) {
+                        auto cc = jobj();
+                        cc->as_object_mut()["type"] = jstr("ephemeral");
+                        bm["cache_control"] = cc;
+                    }
+                    arr->as_array_mut().push_back(block);
                 }
             }
             mo->as_object_mut()["content"] = arr;
@@ -769,17 +874,36 @@ std::string ApiClient::build_body_openai(const Provider& prov,
     // so a local model never sees them.
     if (prov.name == "openrouter" &&
         (!req.reasoning_effort.empty() || req.reasoning_exclude)) {
-        auto reasoning = jobj();
-        auto& rm = reasoning->as_object_mut();
+        auto reasoning_obj = jobj();
+        auto& rm = reasoning_obj->as_object_mut();
         if (!req.reasoning_effort.empty()) {
             rm["effort"] = jstr(req.reasoning_effort);
             m["reasoning_effort"] = jstr(req.reasoning_effort);
         }
         if (req.reasoning_exclude) rm["exclude"] = jbool(true);
-        m["reasoning"] = reasoning;
+        m["reasoning"] = reasoning_obj;
         // GPT-6 routes on OpenRouter honor max_completion_tokens. Keep the
         // max_tokens field already written above for older routes.
         m["max_completion_tokens"] = jnum(static_cast<double>(req.max_tokens));
+    }
+    if (!req.tools.empty()) {
+        auto tools_arr = jarr();
+        for (const auto& t : req.tools) {
+            auto fn = jobj();
+            auto& fm = fn->as_object_mut();
+            fm["name"] = jstr(t.name);
+            if (!t.description.empty()) fm["description"] = jstr(t.description);
+            fm["parameters"] = parse_schema_or_empty(t.parameters_json);
+
+            auto entry = jobj();
+            entry->as_object_mut()["type"]     = jstr("function");
+            entry->as_object_mut()["function"] = fn;
+            tools_arr->as_array_mut().push_back(entry);
+        }
+        m["tools"] = tools_arr;
+        if (!req.tool_choice.empty()) {
+            m["tool_choice"] = jstr(req.tool_choice);
+        }
     }
     if (streaming) {
         m["stream"] = jbool(true);
@@ -802,10 +926,22 @@ std::string ApiClient::build_body_openai(const Provider& prov,
     }
     for (auto& msg : req.messages) {
         auto mo = jobj();
-        mo->as_object_mut()["role"] = jstr(msg.role);
+        auto& mm = mo->as_object_mut();
+        mm["role"] = jstr(msg.role);
+        if (msg.role == "tool") {
+            mm["tool_call_id"] = jstr(msg.tool_call_id);
+            mm["content"]      = jstr(msg.content);
+            msgs->as_array_mut().push_back(mo);
+            continue;
+        }
+        const bool has_tool_calls = (msg.role == "assistant" && !msg.tool_calls.empty());
         if (msg.parts.empty()) {
-            // Fast path: text-only message, emit as a string.
-            mo->as_object_mut()["content"] = jstr(msg.content);
+            if (has_tool_calls && msg.content.empty()) {
+                mm["content"] = jnull();
+            } else {
+                // Fast path: text-only message, emit as a string.
+                mm["content"] = jstr(msg.content);
+            }
         } else {
             // OpenAI Chat Completions multipart shape:
             //   content: [
@@ -838,7 +974,22 @@ std::string ApiClient::build_body_openai(const Provider& prov,
                 }
                 arr->as_array_mut().push_back(block);
             }
-            mo->as_object_mut()["content"] = arr;
+            mm["content"] = arr;
+        }
+        if (has_tool_calls) {
+            auto tcs = jarr();
+            for (const auto& tc : msg.tool_calls) {
+                auto fn = jobj();
+                fn->as_object_mut()["name"]      = jstr(tc.name);
+                fn->as_object_mut()["arguments"] = jstr(tc.arguments.empty() ? "{}" : tc.arguments);
+
+                auto tco = jobj();
+                tco->as_object_mut()["id"]       = jstr(tc.id);
+                tco->as_object_mut()["type"]     = jstr("function");
+                tco->as_object_mut()["function"] = fn;
+                tcs->as_array_mut().push_back(tco);
+            }
+            mm["tool_calls"] = tcs;
         }
         msgs->as_array_mut().push_back(mo);
     }
@@ -880,18 +1031,63 @@ std::string ApiClient::build_body_gemini(const ApiRequest& req) {
         m["systemInstruction"] = sys;
     }
 
+    if (!req.tools.empty()) {
+        auto decls = jarr();
+        for (const auto& t : req.tools) {
+            auto d = jobj();
+            auto& dm = d->as_object_mut();
+            dm["name"] = jstr(t.name);
+            if (!t.description.empty()) dm["description"] = jstr(t.description);
+            dm["parameters"] = parse_schema_or_empty(t.parameters_json);
+            decls->as_array_mut().push_back(d);
+        }
+        auto tool_obj = jobj();
+        tool_obj->as_object_mut()["functionDeclarations"] = decls;
+        auto tools_arr = jarr();
+        tools_arr->as_array_mut().push_back(tool_obj);
+        m["tools"] = tools_arr;
+    }
+
     auto contents = jarr();
-    for (auto& msg : req.messages) {
+    const size_t count = req.messages.size();
+    for (size_t i = 0; i < count; ++i) {
+        const auto& msg = req.messages[i];
+        if (msg.role == "tool") {
+            size_t j = i;
+            while (j + 1 < count && req.messages[j + 1].role == "tool") ++j;
+            auto entry = jobj();
+            entry->as_object_mut()["role"] = jstr("user");
+            auto parts = jarr();
+            for (size_t k = i; k <= j; ++k) {
+                const auto& tm = req.messages[k];
+                auto resp_obj = jobj();
+                resp_obj->as_object_mut()["output"] = jstr(tm.content);
+                auto fr = jobj();
+                fr->as_object_mut()["name"]     = jstr(tm.tool_name.empty() ? tm.tool_call_id : tm.tool_name);
+                fr->as_object_mut()["response"] = resp_obj;
+                auto p = jobj();
+                p->as_object_mut()["functionResponse"] = fr;
+                parts->as_array_mut().push_back(p);
+            }
+            entry->as_object_mut()["parts"] = parts;
+            contents->as_array_mut().push_back(entry);
+            i = j;
+            continue;
+        }
+
         auto entry = jobj();
         const std::string role = (msg.role == "assistant") ? "model" : msg.role;
         entry->as_object_mut()["role"] = jstr(role);
 
+        const bool has_tool_calls = (msg.role == "assistant" && !msg.tool_calls.empty());
         auto parts = jarr();
         if (msg.parts.empty()) {
-            // Text-only path — single {text} part.
-            auto part = jobj();
-            part->as_object_mut()["text"] = jstr(msg.content);
-            parts->as_array_mut().push_back(part);
+            if (!has_tool_calls || !msg.content.empty()) {
+                // Text-only path — single {text} part.
+                auto part = jobj();
+                part->as_object_mut()["text"] = jstr(msg.content);
+                parts->as_array_mut().push_back(part);
+            }
         } else {
             // Gemini parts shape: {text} for prose, {inlineData:{mimeType,
             // data}} for base64 images, {fileData:{mimeType, fileUri}} for
@@ -912,6 +1108,16 @@ std::string ApiClient::build_body_gemini(const ApiRequest& req) {
                     inl->as_object_mut()["data"]     = jstr(part.image_data);
                     p->as_object_mut()["inlineData"] = inl;
                 }
+                parts->as_array_mut().push_back(p);
+            }
+        }
+        if (has_tool_calls) {
+            for (const auto& tc : msg.tool_calls) {
+                auto fc = jobj();
+                fc->as_object_mut()["name"] = jstr(tc.name);
+                fc->as_object_mut()["args"] = parse_args_object_or_empty(tc.arguments);
+                auto p = jobj();
+                p->as_object_mut()["functionCall"] = fc;
                 parts->as_array_mut().push_back(p);
             }
         }
@@ -1161,11 +1367,21 @@ ApiResponse ApiClient::parse_body_anthropic(const std::string& body) {
         auto content = root->get("content");
         if (content && content->is_array()) {
             for (auto& block : content->as_array()) {
-                if (block && block->get_string("type") == "text") {
+                if (!block) continue;
+                const std::string btype = block->get_string("type");
+                if (btype == "text") {
                     resp.content += block->get_string("text");
+                } else if (btype == "tool_use") {
+                    ToolCall tc;
+                    tc.id   = block->get_string("id");
+                    tc.name = block->get_string("name");
+                    auto inp = block->get("input");
+                    tc.arguments = (inp && !inp->is_null()) ? json_serialize(*inp) : "{}";
+                    resp.tool_calls.push_back(std::move(tc));
                 }
             }
         }
+        if (!resp.tool_calls.empty()) resp.had_tool_calls = true;
         resp.stop_reason = root->get_string("stop_reason");
         auto usage = root->get("usage");
         if (usage && usage->is_object()) {
@@ -1305,7 +1521,29 @@ ApiResponse ApiClient::parse_body_openai(const std::string& body) {
             auto& ch0 = choices->as_array().front();
             if (ch0) {
                 auto msg = ch0->get("message");
-                if (msg) resp.content = msg->get_string("content");
+                if (msg) {
+                    resp.content = msg->get_string("content");
+                    auto tcs = msg->get("tool_calls");
+                    if (tcs && tcs->is_array()) {
+                        for (const auto& item : tcs->as_array()) {
+                            if (!item || !item->is_object()) continue;
+                            ToolCall tc;
+                            tc.id = item->get_string("id");
+                            auto fn = item->get("function");
+                            if (fn && fn->is_object()) {
+                                tc.name = fn->get_string("name");
+                                auto args = fn->get("arguments");
+                                if (args) {
+                                    if (args->is_string()) tc.arguments = args->as_string();
+                                    else if (!args->is_null()) tc.arguments = json_serialize(*args);
+                                }
+                            }
+                            if (tc.arguments.empty()) tc.arguments = "{}";
+                            if (!tc.name.empty()) resp.tool_calls.push_back(std::move(tc));
+                        }
+                    }
+                }
+                if (!resp.tool_calls.empty()) resp.had_tool_calls = true;
                 resp.stop_reason = ch0->get_string("finish_reason");
                 parse_openai_logprobs(*ch0, resp);
             }
@@ -1338,8 +1576,19 @@ ApiResponse ApiClient::parse_body_gemini(const std::string& body) {
                 if (cont) {
                     auto parts = cont->get("parts");
                     if (parts && parts->is_array()) {
+                        int fc_seq = 0;
                         for (auto& part : parts->as_array()) {
                             if (!part) continue;
+                            auto fc = part->get("functionCall");
+                            if (fc && fc->is_object()) {
+                                ToolCall tc;
+                                tc.id = "gemini_call_" + std::to_string(fc_seq++);
+                                tc.name = fc->get_string("name");
+                                auto args = fc->get("args");
+                                tc.arguments = (args && !args->is_null()) ? json_serialize(*args) : "{}";
+                                if (!tc.name.empty()) resp.tool_calls.push_back(std::move(tc));
+                                continue;
+                            }
                             std::string text = part->get_string("text");
                             if (text.empty()) continue;
                             // Thought summaries carry `"thought": true`.
@@ -1350,6 +1599,7 @@ ApiResponse ApiClient::parse_body_gemini(const std::string& body) {
                             }
                         }
                     }
+                    if (!resp.tool_calls.empty()) resp.had_tool_calls = true;
                 }
                 resp.stop_reason = c0->get_string("finishReason");
             }
@@ -1591,19 +1841,65 @@ ApiResponse ApiClient::complete(const ApiRequest& req) {
 
 // ─── Streaming ───────────────────────────────────────────────────────────────
 
+namespace {
+
+// Incremental tool-call accumulator shared by OpenAI, Anthropic, and Gemini
+// SSE decoders.  OpenAI and Anthropic stream tool arguments in chunks keyed
+// by a slot index; Gemini emits whole functionCall parts.
+struct StreamToolState {
+    std::map<int, ToolCall> pending;
+    std::vector<ToolCall>   completed;
+    int                     synthetic_id = 0;
+
+    void flush(ApiResponse& resp) {
+        for (auto& [idx, tc] : pending) {
+            if (tc.name.empty()) continue;
+            if (tc.id.empty()) {
+                tc.id = "call_" + std::to_string(synthetic_id++);
+            }
+            if (tc.arguments.empty()) tc.arguments = "{}";
+            resp.tool_calls.push_back(std::move(tc));
+        }
+        for (auto& tc : completed) {
+            if (tc.name.empty()) continue;
+            if (tc.id.empty()) {
+                tc.id = "call_" + std::to_string(synthetic_id++);
+            }
+            if (tc.arguments.empty()) tc.arguments = "{}";
+            resp.tool_calls.push_back(std::move(tc));
+        }
+        if (!resp.tool_calls.empty()) resp.had_tool_calls = true;
+    }
+};
+
+} // namespace
+
 // Anthropic event-stream: `event: <type>\ndata: <json>\n\n`.  We key off the
 // JSON's "type" field rather than the event: line — same information, and
 // message_start / message_delta carry token usage.
 static void process_anthropic_event(const std::string& data,
                                      std::string& content,
                                      ApiResponse& resp,
+                                     StreamToolState& tool_state,
                                      StreamCallback cb,
                                      ReasoningCallback reasoning_cb) {
     if (data.empty() || data == "[DONE]") return;
     try {
         auto root = json_parse(data);
         std::string type = root->get_string("type");
-        if (type == "content_block_delta") {
+        if (type == "content_block_start") {
+            auto block = root->get("content_block");
+            if (block && block->is_object() && block->get_string("type") == "tool_use") {
+                int idx = root->get_int("index", static_cast<int>(tool_state.pending.size()));
+                ToolCall& tc = tool_state.pending[idx];
+                tc.id   = block->get_string("id");
+                tc.name = block->get_string("name");
+                auto inp = block->get("input");
+                if (inp && inp->is_object() && !inp->as_object().empty()) {
+                    tc.arguments = json_serialize(*inp);
+                }
+            }
+        } else if (type == "content_block_delta") {
             auto delta = root->get("delta");
             if (delta) {
                 const std::string dtype = delta->get_string("type");
@@ -1618,6 +1914,12 @@ static void process_anthropic_event(const std::string& data,
                     if (!think.empty()) {
                         resp.reasoning += think;
                         if (reasoning_cb) reasoning_cb(think);
+                    }
+                } else if (dtype == "input_json_delta") {
+                    int idx = root->get_int("index", 0);
+                    auto it = tool_state.pending.find(idx);
+                    if (it != tool_state.pending.end()) {
+                        it->second.arguments += delta->get_string("partial_json");
                     }
                 }
             }
@@ -1652,6 +1954,7 @@ static void process_anthropic_event(const std::string& data,
 static void process_openai_event(const std::string& data,
                                   std::string& content,
                                   ApiResponse& resp,
+                                  StreamToolState& tool_state,
                                   StreamCallback cb,
                                   ReasoningCallback reasoning_cb) {
     if (data.empty() || data == "[DONE]") return;
@@ -1682,20 +1985,36 @@ static void process_openai_event(const std::string& data,
                         resp.reasoning += think;
                         if (reasoning_cb) reasoning_cb(think);
                     }
+                    // Incremental tool_calls deltas keyed by slot index.
+                    auto tcs = delta->get("tool_calls");
+                    if (tcs && tcs->is_array()) {
+                        for (const auto& item : tcs->as_array()) {
+                            if (!item || !item->is_object()) continue;
+                            int idx = item->get_int("index", 0);
+                            ToolCall& tc = tool_state.pending[idx];
+                            std::string id = item->get_string("id");
+                            if (!id.empty()) tc.id = id;
+                            auto fn = item->get("function");
+                            if (fn && fn->is_object()) {
+                                std::string fname = fn->get_string("name");
+                                if (!fname.empty()) tc.name += fname;
+                                auto args = fn->get("arguments");
+                                if (args) {
+                                    if (args->is_string()) {
+                                        tc.arguments += args->as_string();
+                                    } else if (!args->is_null()) {
+                                        tc.arguments = json_serialize(*args);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 std::string finish = ch0->get_string("finish_reason");
                 if (!finish.empty()) resp.stop_reason = finish;
             }
         }
-        auto usage = root->get("usage");
-        if (usage && usage->is_object()) {
-            resp.input_tokens  = usage->get_int("prompt_tokens");
-            resp.output_tokens = usage->get_int("completion_tokens");
-            auto details = usage->get("prompt_tokens_details");
-            if (details && details->is_object()) {
-                resp.cache_read_tokens = details->get_int("cached_tokens");
-            }
-        }
+        parse_openai_usage(*root, resp);
     } catch (...) {
         // Ignore malformed chunk.
     }
@@ -1709,6 +2028,7 @@ static void process_openai_event(const std::string& data,
 static void process_gemini_event(const std::string& data,
                                   std::string& content,
                                   ApiResponse& resp,
+                                  StreamToolState& tool_state,
                                   StreamCallback cb,
                                   ReasoningCallback reasoning_cb) {
     if (data.empty()) return;
@@ -1731,6 +2051,16 @@ static void process_gemini_event(const std::string& data,
                     if (parts && parts->is_array()) {
                         for (auto& part : parts->as_array()) {
                             if (!part) continue;
+                            auto fc = part->get("functionCall");
+                            if (fc && fc->is_object()) {
+                                ToolCall tc;
+                                tc.id = "gemini_call_" + std::to_string(tool_state.synthetic_id++);
+                                tc.name = fc->get_string("name");
+                                auto args = fc->get("args");
+                                tc.arguments = (args && !args->is_null()) ? json_serialize(*args) : "{}";
+                                if (!tc.name.empty()) tool_state.completed.push_back(std::move(tc));
+                                continue;
+                            }
                             std::string text = part->get_string("text");
                             if (text.empty()) continue;
                             if (part->get_bool("thought")) {
@@ -1760,11 +2090,56 @@ static void process_gemini_event(const std::string& data,
     }
 }
 
+ApiResponse ApiClient::parse_sse_stream(Provider::Format fmt,
+                                        const std::string& sse_payload,
+                                        StreamCallback cb,
+                                        ReasoningCallback reasoning_cb) {
+    ApiResponse resp;
+    resp.ok = true;
+    std::string content;
+    StreamToolState tool_state;
+
+    auto handle_line = [&](const std::string& line) {
+        if (line.empty() || line == "\r") return;
+        if (line.size() > 6 && line.compare(0, 6, "data: ") == 0) {
+            std::string data = line.substr(6);
+            if (!data.empty() && data.back() == '\r') data.pop_back();
+            switch (fmt) {
+                case Provider::FORMAT_ANTHROPIC:
+                    process_anthropic_event(data, content, resp, tool_state, cb, reasoning_cb);
+                    break;
+                case Provider::FORMAT_GEMINI:
+                    process_gemini_event(data, content, resp, tool_state, cb, reasoning_cb);
+                    break;
+                case Provider::FORMAT_OPENAI_CHAT: default:
+                    process_openai_event(data, content, resp, tool_state, cb, reasoning_cb);
+                    break;
+            }
+        }
+    };
+
+    size_t pos = 0;
+    while (pos < sse_payload.size()) {
+        size_t nl = sse_payload.find('\n', pos);
+        if (nl == std::string::npos) {
+            handle_line(sse_payload.substr(pos));
+            break;
+        }
+        handle_line(sse_payload.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+
+    resp.content = std::move(content);
+    tool_state.flush(resp);
+    return resp;
+}
+
 ApiResponse ApiClient::read_streaming_response(Conn& c, StreamCallback cb,
                                                  Provider::Format fmt) {
     ApiResponse resp;
     resp.ok = true;
     std::string content;
+    StreamToolState tool_state;
 
     std::string headers, leftover;
     if (!read_http_headers(c, headers, leftover)) {
@@ -1829,13 +2204,13 @@ ApiResponse ApiClient::read_streaming_response(Conn& c, StreamCallback cb,
             if (!data.empty() && data.back() == '\r') data.pop_back();
             switch (fmt) {
                 case Provider::FORMAT_ANTHROPIC:
-                    process_anthropic_event(data, content, resp, cb, reasoning_cb_);
+                    process_anthropic_event(data, content, resp, tool_state, cb, reasoning_cb_);
                     break;
                 case Provider::FORMAT_GEMINI:
-                    process_gemini_event(data, content, resp, cb, reasoning_cb_);
+                    process_gemini_event(data, content, resp, tool_state, cb, reasoning_cb_);
                     break;
                 case Provider::FORMAT_OPENAI_CHAT: default:
-                    process_openai_event(data, content, resp, cb, reasoning_cb_);
+                    process_openai_event(data, content, resp, tool_state, cb, reasoning_cb_);
                     break;
             }
         }
@@ -1911,6 +2286,7 @@ ApiResponse ApiClient::read_streaming_response(Conn& c, StreamCallback cb,
 stream_done:
     if (!line_buf.empty()) process_line(line_buf);
     resp.content = content;
+    tool_state.flush(resp);
     if (is_request_cancelled() ||
         hard_cancelled_.load(std::memory_order_acquire)) {
         resp.ok         = false;
