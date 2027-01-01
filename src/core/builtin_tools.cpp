@@ -8,6 +8,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -1546,10 +1547,16 @@ bool verify_navigated_url_ssrf(const std::string& mcp_output, std::string& block
     return true;
 }
 
+struct BrowseLock {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool busy = false;
+};
+
 ToolResult handle_browse(const JsonValue& args,
                          const ToolContext& ctx,
                          const MCPInvoker& mcp,
-                         std::timed_mutex& browse_mu) {
+                         BrowseLock& browse_lock) {
     const std::string url = args.get_string("url");
     if (url.empty()) return {false, "ERR: browse requires 'url'", {}};
 
@@ -1566,13 +1573,27 @@ ToolResult handle_browse(const JsonValue& args,
     if (is_cancelled(ctx)) return {false, "ERR: request cancelled", {}};
 
     // Serialize navigate + snapshot within this session's browser instance,
-    // polling cancellation so a cancelled waiter does not block indefinitely.
-    std::unique_lock<std::timed_mutex> lk(browse_mu, std::defer_lock);
-    while (!lk.try_lock_for(std::chrono::milliseconds(10))) {
+    // waking immediately on completion while polling cancellation every 10 ms.
+    {
+        std::unique_lock<std::mutex> lk(browse_lock.mu);
+        while (browse_lock.busy) {
+            if (is_cancelled(ctx)) return {false, "ERR: request cancelled", {}};
+            browse_lock.cv.wait_for(lk, std::chrono::milliseconds(10),
+                                    [&] { return !browse_lock.busy; });
+        }
         if (is_cancelled(ctx)) return {false, "ERR: request cancelled", {}};
+        browse_lock.busy = true;
     }
-
-    if (is_cancelled(ctx)) return {false, "ERR: request cancelled", {}};
+    struct BrowseUnlockGuard {
+        BrowseLock& lock;
+        ~BrowseUnlockGuard() {
+            {
+                std::lock_guard<std::mutex> lk(lock.mu);
+                lock.busy = false;
+            }
+            lock.cv.notify_one();
+        }
+    } browse_guard{browse_lock};
 
     JsonValue nav_obj(JsonValue::Value{JsonObject{{"url", jstr(url)}}});
     const std::string nav_res =
@@ -1794,15 +1815,15 @@ void register_builtin_tools(ToolRegistry& registry,
                 return {!result_is_error(res), res, {}};
             });
 
-        auto browse_mu = std::make_shared<std::timed_mutex>();
+        auto browse_lock = std::make_shared<BrowseLock>();
         registry.register_tool(
             ToolDefinition{
                 "browse",
                 "Render a JS-heavy HTTP(S) page via the configured Playwright MCP server and return its accessibility snapshot (SSRF-guarded).",
                 R"json({"type":"object","properties":{"url":{"type":"string","description":"HTTP or HTTPS URL to browse"}},"required":["url"]})json",
             },
-            [mcp = cfg.mcp_invoker, browse_mu](const JsonValue& args, const ToolContext& ctx) -> ToolResult {
-                return handle_browse(args, ctx, mcp, *browse_mu);
+            [mcp = cfg.mcp_invoker, browse_lock](const JsonValue& args, const ToolContext& ctx) -> ToolResult {
+                return handle_browse(args, ctx, mcp, *browse_lock);
             });
     }
 }
