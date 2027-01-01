@@ -363,6 +363,11 @@ core::SessionTurnOptions ReplSession::build_pane_turn_options(
     Pane* p = &pane;
     const std::string conv_id = pane.conversation_id;
     const std::string pane_agent = pane.current_agent;
+    topts.on_checkpoint = [this, conv_id]() {
+        if (!conv_id.empty()) {
+            conversation_store.mark_dirty(conv_id, orch);
+        }
+    };
     topts.on_event = [this, p, conv_id, pane_agent](const core::RuntimeEvent& ev) {
         using K = core::RuntimeEvent::Kind;
         switch (ev.kind) {

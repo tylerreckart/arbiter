@@ -5763,6 +5763,7 @@ struct V2TenantRuntime {
     std::unique_ptr<ApiClient>         client;
     std::shared_ptr<CancelToken>       cancel_token;
     std::unique_ptr<core::CoreRuntime> runtime;
+    std::string                        workspace_root;
 };
 
 std::unique_ptr<V2TenantRuntime> build_v2_tenant_runtime(
@@ -5793,6 +5794,7 @@ std::unique_ptr<V2TenantRuntime> build_v2_tenant_runtime(
     if (sandbox_mgr) {
         tenant_workspace_root = sandbox_mgr->ensure_workspace(tenant.id);
     }
+    out->workspace_root = tenant_workspace_root;
 
     if (!write_interceptor) {
         auto bytes = std::make_shared<std::atomic<size_t>>(0);
@@ -6000,6 +6002,7 @@ void handle_a2a_message_send(int fd,
                               *v2->client};
 
     core::TurnOptions topts;
+    topts.workspace_root = v2->workspace_root;
     topts.cancel = v2->cancel_token;
     topts.stream = false;
 
@@ -6225,6 +6228,7 @@ void handle_a2a_message_stream(int fd,
 
     std::atomic<bool> working_persisted{false};
     core::TurnOptions topts;
+    topts.workspace_root = v2->workspace_root;
     topts.cancel = v2->cancel_token;
     topts.stream = true;
     topts.on_event = [&](const core::RuntimeEvent& ev) {
@@ -8072,6 +8076,7 @@ BlockingTurnResult run_v2_blocking_turn(
     TenantPreflight preflight{TenantGate::create(tenants, tenant), *v2->client};
 
     core::TurnOptions topts;
+    topts.workspace_root = v2->workspace_root;
     topts.cancel = v2->cancel_token;
     topts.stream = false;
 

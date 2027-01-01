@@ -34,6 +34,7 @@ struct SessionTurnOptions {
     ConfirmFn                    confirm;
     StreamCallback               on_text_delta;
     EventCallback                on_event;
+    std::function<void()>        on_checkpoint; // invoked after mid-turn tool steps are committed
 };
 
 class SessionRuntime {
@@ -95,6 +96,7 @@ private:
     struct AgentHistory {
         std::vector<Message> messages;
         CompactionState      compaction;
+        int                  last_input_tokens = 0;
     };
 
     static AgentSpec make_default_index_spec();

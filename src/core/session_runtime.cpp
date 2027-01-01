@@ -376,6 +376,7 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
     std::vector<AgentSpec> all_specs;
     std::vector<Message> full_history;
     CompactionState compaction;
+    int last_input_tokens = 0;
     std::function<std::string(const std::string&, const std::string&)> spawner;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -386,6 +387,7 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
         auto& ah = conversations_[conv_id][target_id];
         full_history = ah.messages;
         compaction = ah.compaction;
+        last_input_tokens = ah.last_input_tokens;
         loaded_conversations_.insert(conv_id);
         spawner = pane_spawner_;
     }
@@ -435,18 +437,70 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
         rt.register_profile(std::move(s));
     }
 
-    // Build model-facing history view if compaction state exists.
+    // Build model-facing history view and run automatic context compaction
+    // when history approaches the model's context window.
     std::vector<Message> model_history =
         compaction.summary.empty()
             ? full_history
             : build_model_messages(full_history, compaction);
+    {
+        const CompactionConfig ccfg = compaction_config_from_env();
+        if (should_auto_compact(ccfg, last_input_tokens, jcfg.default_model,
+                                full_history.size(),
+                                model_view_char_count(model_history))) {
+            if (run_compaction(client_, jcfg.default_model, full_history,
+                               compaction, ccfg)) {
+                model_history = build_model_messages(full_history, compaction);
+                last_input_tokens = 0;
+                std::lock_guard<std::mutex> lk(mu_);
+                auto& ah = conversations_[conv_id][target_id];
+                ah.compaction = compaction;
+                ah.last_input_tokens = 0;
+            }
+        }
+    }
     const size_t base_model_count = model_history.size();
+    size_t synced_model_count = base_model_count;
 
     // Record tool traces + thinking emitted during this turn so transcript
     // replay after conversation switch preserves them faithfully.
     std::vector<ToolTraceEntry> turn_traces;
     std::string turn_thinking;
     std::mutex trace_mu;
+
+    // Commit any messages appended to `model_history` since the last sync
+    // into durable conversation history so mid-turn tool steps survive crashes.
+    auto sync_progress = [&](bool final_pass) {
+        if (model_history.size() <= synced_model_count) return;
+        std::vector<Message> delta(
+            model_history.begin() + static_cast<std::ptrdiff_t>(synced_model_count),
+            model_history.end());
+        synced_model_count = model_history.size();
+        if (final_pass) {
+            for (auto it = delta.rbegin(); it != delta.rend(); ++it) {
+                if (it->role == "assistant") {
+                    std::lock_guard<std::mutex> lk(trace_mu);
+                    if (!turn_thinking.empty() && it->thinking.empty()) {
+                        it->thinking = turn_thinking;
+                    }
+                    if (!turn_traces.empty() && it->tool_trace.empty()) {
+                        it->tool_trace = turn_traces;
+                    }
+                    break;
+                }
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto& ah = conversations_[conv_id][target_id];
+            for (auto& m : delta) {
+                ah.messages.push_back(std::move(m));
+            }
+        }
+        if (opts.on_checkpoint) {
+            try { opts.on_checkpoint(); } catch (...) {}
+        }
+    };
 
     TurnOptions topts;
     topts.workspace_root = opts.workspace_root;
@@ -460,17 +514,22 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
             std::lock_guard<std::mutex> lk(trace_mu);
             turn_thinking += ev.text;
         } else if (ev.kind == RuntimeEvent::Kind::ToolEnd) {
-            std::lock_guard<std::mutex> lk(trace_mu);
-            ToolTraceEntry te;
-            te.id = ev.tool_call_id;
-            te.label = ev.tool_name;
-            te.kind = ev.tool_name;
-            te.detail = ev.tool_args;
-            te.ok = ev.ok;
-            te.result_preview = ev.text.size() > 200
-                ? ev.text.substr(0, 197) + "..."
-                : ev.text;
-            turn_traces.push_back(std::move(te));
+            {
+                std::lock_guard<std::mutex> lk(trace_mu);
+                ToolTraceEntry te;
+                te.id = ev.tool_call_id;
+                te.label = ev.tool_name;
+                te.kind = ev.tool_name;
+                te.detail = ev.tool_args;
+                te.ok = ev.ok;
+                te.result_preview = ev.text.size() > 200
+                    ? ev.text.substr(0, 197) + "..."
+                    : ev.text;
+                turn_traces.push_back(std::move(te));
+            }
+            if (ev.depth == 0) {
+                sync_progress(/*final_pass=*/false);
+            }
         }
         if (opts.on_event) opts.on_event(ev);
     };
@@ -482,16 +541,20 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
         res = rt.run_turn(target_spec, model_history, prompt, topts);
     }
 
-    // Commit new messages appended during this turn into durable history.
-    if (model_history.size() > base_model_count) {
-        std::vector<Message> appended(
-            model_history.begin() + static_cast<std::ptrdiff_t>(base_model_count),
-            model_history.end());
-        // Attach captured thinking / tool trace onto the final assistant message
-        // for TUI transcript replay.
-        for (auto it = appended.rbegin(); it != appended.rend(); ++it) {
+    // Commit any remaining messages appended during this turn and attach
+    // thinking/tool traces to the final assistant message for replay.
+    sync_progress(/*final_pass=*/true);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto& ah = conversations_[conv_id][target_id];
+        if (res.input_tokens > 0) {
+            ah.last_input_tokens = res.input_tokens;
+        }
+        // If final_pass had no new messages beyond the last mid-turn checkpoint,
+        // still attach captured thinking/tool traces onto the last assistant msg.
+        for (auto it = ah.messages.rbegin(); it != ah.messages.rend(); ++it) {
             if (it->role == "assistant") {
-                std::lock_guard<std::mutex> lk(trace_mu);
+                std::lock_guard<std::mutex> tlk(trace_mu);
                 if (!turn_thinking.empty() && it->thinking.empty()) {
                     it->thinking = turn_thinking;
                 }
@@ -500,11 +563,6 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
                 }
                 break;
             }
-        }
-        std::lock_guard<std::mutex> lk(mu_);
-        auto& ah = conversations_[conv_id][target_id];
-        for (auto& m : appended) {
-            ah.messages.push_back(std::move(m));
         }
     }
 

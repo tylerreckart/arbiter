@@ -68,6 +68,7 @@ public:
                       OutputQueue* oq = nullptr);
 
     bool kill   (const std::string& lid);
+    void kill_for_output_queue(const OutputQueue* oq);
     bool suspend(const std::string& lid);
     bool resume (const std::string& lid);
     bool inject (const std::string& lid, const std::string& msg);

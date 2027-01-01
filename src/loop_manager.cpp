@@ -132,6 +132,31 @@ bool LoopManager::kill(const std::string& lid) {
     return true;
 }
 
+void LoopManager::kill_for_output_queue(const OutputQueue* oq) {
+    if (!oq) return;
+    std::vector<std::unique_ptr<LoopEntry>> victims;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto it = loops_.begin(); it != loops_.end(); ) {
+            if (it->second && it->second->oq == oq) {
+                victims.push_back(std::move(it->second));
+                it = loops_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto& e : victims) {
+        { std::lock_guard<std::mutex> ek(e->mu); e->stop_req = true; }
+        if (e->cancel_token) {
+            e->cancel_token->request_cancel();
+            if (e->runtime) e->runtime->cancel_token(e->cancel_token);
+        }
+        e->cv.notify_all();
+        if (e->thread.joinable()) e->thread.join();
+    }
+}
+
 bool LoopManager::suspend(const std::string& lid) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = loops_.find(lid);

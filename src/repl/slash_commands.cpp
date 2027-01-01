@@ -495,6 +495,13 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                     return;
                 }
                 auto base_opts = build_pane_turn_options(pane);
+                // Background loops report via LoopManager's OutputQueue (and
+                // are stopped/joined when this pane closes), so drop the
+                // per-pane thinking/streaming event hook to avoid clobbering
+                // interactive turns on the same pane.
+                base_opts.on_event = nullptr;
+                base_opts.on_text_delta = nullptr;
+                base_opts.stream = false;
                 std::string lid = loops.start(
                     orch, pane.conversation_id, id, prompt,
                     std::move(base_opts), &output_queue);

@@ -438,6 +438,16 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
             ToolResult tres = registry_.invoke(tc, spec.tools, tctx);
             out.tool_calls_executed++;
 
+            const std::string preview = truncate_preview(tres.output);
+
+            Message tmsg;
+            tmsg.role = "tool";
+            tmsg.tool_call_id = tc.id;
+            tmsg.tool_name = tc.name;
+            tmsg.tool_is_error = !tres.ok;
+            tmsg.content = std::move(tres.output);
+            history.push_back(std::move(tmsg));
+
             {
                 RuntimeEvent ev;
                 ev.kind = RuntimeEvent::Kind::ToolEnd;
@@ -448,19 +458,11 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
                 ev.tool_name = tc.name;
                 ev.tool_args = tc.arguments;
                 ev.ok = tres.ok;
-                ev.text = truncate_preview(tres.output);
+                ev.text = preview;
                 ev.turn = turn;
                 ev.depth = opts.depth;
                 emit_event(opts, ev);
             }
-
-            Message tmsg;
-            tmsg.role = "tool";
-            tmsg.tool_call_id = tc.id;
-            tmsg.tool_name = tc.name;
-            tmsg.tool_is_error = !tres.ok;
-            tmsg.content = std::move(tres.output);
-            history.push_back(std::move(tmsg));
 
             for (auto& att : tres.attachments) {
                 extra_attachments.push_back(std::move(att));
