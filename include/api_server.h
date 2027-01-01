@@ -48,6 +48,7 @@
 // architecture the path of least resistance.
 
 #include "api_client.h"
+#include "commands.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -323,6 +324,13 @@ void wire_orchestrator_tools(Orchestrator& orch,
 // Per-exec-thread override for tool conversation scope.  Pane exec threads
 // set this at turn start so concurrent panes don't share one atomic id.
 void set_tool_conversation_tls(int64_t conversation_id);
+
+// Shared v2 native tool bridges built from ApiServerOptions (used by both
+// HTTP handlers and one-shot CLI `--send`).  Returns null when unconfigured.
+SearchInvoker make_search_invoker(const ApiServerOptions& opts);
+MCPInvoker    make_mcp_invoker(
+    const ApiServerOptions& opts,
+    const std::function<void(const std::string&)>& log_error = {});
 
 class ApiServer {
 public:

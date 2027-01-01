@@ -448,15 +448,22 @@ Tenant ensure_primary_tenant(TenantStore& store) {
 
 void cmd_oneshot(const std::string& agent_id, const std::string& msg,
                  const std::string& model_override,
-                 bool allow_host_exec,
+                 std::optional<bool> allow_host_exec,
                  const std::string& workspace_root) {
     const std::string dir = get_config_dir();
-    ApiClient client(get_api_keys());
+    const auto api_keys = get_api_keys();
+    ApiClient client(api_keys);
 
     const char* env_exec = std::getenv("ARBITER_ALLOW_HOST_EXEC");
     const bool exec_from_env = env_exec && env_exec[0] != '\0' && env_exec[0] != '0';
     const char* env_verbose = std::getenv("ARBITER_VERBOSE");
     const bool verbose = env_verbose && env_verbose[0] != '\0' && env_verbose[0] != '0';
+
+    const bool effective_host_exec =
+        allow_host_exec.has_value() ? *allow_host_exec : exec_from_env;
+
+    const ApiServerOptions cli_api_opts =
+        make_cli_api_options(dir, api_keys, effective_host_exec);
 
     core::OneshotOptions opts;
     opts.agent_id = agent_id;
@@ -464,8 +471,12 @@ void cmd_oneshot(const std::string& agent_id, const std::string& msg,
     opts.model = model_override;
     opts.agents_dir = dir + "/agents";
     opts.workspace_root = workspace_root;
-    opts.allow_host_exec = allow_host_exec || exec_from_env;
+    opts.allow_host_exec = effective_host_exec;
     opts.stream = true;
+    opts.search_invoker = make_search_invoker(cli_api_opts);
+    opts.mcp_invoker = make_mcp_invoker(cli_api_opts, [verbose](const std::string& err) {
+        if (verbose) std::cerr << "[mcp] " << err << "\n";
+    });
 
     bool streamed_any = false;
     auto on_delta = [&](const std::string& chunk) {

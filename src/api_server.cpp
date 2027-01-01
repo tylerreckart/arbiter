@@ -878,8 +878,13 @@ parse_agent_def_body(const HttpRequest& req,
     }
 
     ParsedAgentDef p;
-    p.agent_id       = agent_id;
-    p.canonical_json = json_serialize(*def);
+    p.agent_id = agent_id;
+    // Inject the resolved agent_id (e.g. from PATCH /v1/agents/:id URL) before
+    // parsing so callers may omit a duplicate "id" inside agent_def.
+    auto def_with_id = jobj();
+    def_with_id->as_object_mut() = def->as_object();
+    def_with_id->as_object_mut()["id"] = jstr(agent_id);
+    p.canonical_json = json_serialize(*def_with_id);
 
     try {
         core::AgentSpec spec = core::AgentSpec::from_json(p.canonical_json);
@@ -5376,16 +5381,24 @@ void handle_reconcile_post(int fd, const HttpRequest& req,
     if (jit_client) {
         core::ToolRegistry reg;
         core::BuiltinToolsConfig bcfg;
-        bcfg.allow_host_exec = opts.host_exec_enabled && !opts.sandbox_enabled;
+        bcfg.allow_fs_read = !spec.workspace.root.empty();
         bcfg.allow_fetch = true;
-        if (auto exec_inv = make_exec_invoker_callback(opts, tenant.id, nullptr)) {
-            bcfg.exec_invoker = std::move(exec_inv);
+        if (opts.sandbox) {
+            bcfg.allow_host_exec = false;
+            if (auto exec_inv = make_exec_invoker_callback(opts, tenant.id, nullptr)) {
+                bcfg.exec_invoker = std::move(exec_inv);
+            }
+        } else {
+            // Leave exec_invoker null for host exec so builtin_tools calls
+            // cmd_exec(cmd, /*confirmed=*/false), enforcing the destructive-
+            // command and shell-pipeline approval gate.
+            bcfg.allow_host_exec = opts.host_exec_enabled && !opts.sandbox_enabled;
         }
         if (auto search_inv = make_search_invoker_callback(opts)) {
             bcfg.search_invoker = std::move(search_inv);
         }
         auto mcp_mgr = make_mcp_manager(opts, [](const std::string&) {});
-        if (mcp_mgr) {
+        if (mcp_mgr && !mcp_mgr->server_names().empty()) {
             bcfg.mcp_invoker = make_mcp_invoker_callback(mcp_mgr);
         }
         core::register_builtin_tools(reg, bcfg);
@@ -9788,20 +9801,35 @@ void handle_orchestrate(int fd, const HttpRequest& req,
                " bytes for '" + path + "' (streamed to client" + sandbox_suffix;
     };
 
+    std::string tenant_workspace_root;
+    if (sandbox_mgr) {
+        tenant_workspace_root = sandbox_mgr->ensure_workspace(tenant.id);
+    }
+
     core::ToolRegistry reg;
     core::BuiltinToolsConfig bcfg;
+    // Never expose read_file / list_files without a tenant-owned workspace
+    // root (otherwise empty workspace_root would resolve to the server CWD).
+    bcfg.allow_fs_read = !tenant_workspace_root.empty();
     bcfg.write_interceptor = write_interceptor;
-    bcfg.allow_host_exec = opts.host_exec_enabled && !opts.sandbox_enabled;
     bcfg.allow_fetch = true;
-    if (auto exec_inv = make_exec_invoker_callback(opts, tenant.id, nullptr)) {
-        bcfg.exec_invoker = std::move(exec_inv);
+    if (sandbox_mgr) {
+        bcfg.allow_host_exec = false;
+        if (auto exec_inv = make_exec_invoker_callback(opts, tenant.id, nullptr)) {
+            bcfg.exec_invoker = std::move(exec_inv);
+        }
+    } else {
+        // Leave exec_invoker null for host exec so builtin_tools calls
+        // cmd_exec(cmd, /*confirmed=*/false), preserving the destructive-
+        // command and shell-pipeline rejection gate without blocking writes.
+        bcfg.allow_host_exec = opts.host_exec_enabled && !opts.sandbox_enabled;
     }
     if (auto search_inv = make_search_invoker_callback(opts)) {
         bcfg.search_invoker = std::move(search_inv);
     }
     auto mcp_mgr = make_mcp_manager(opts,
         [&log_error](const std::string& m) { log_error(m); });
-    if (mcp_mgr) {
+    if (mcp_mgr && !mcp_mgr->server_names().empty()) {
         bcfg.mcp_invoker = make_mcp_invoker_callback(mcp_mgr);
     }
     core::register_builtin_tools(reg, bcfg);
@@ -9867,12 +9895,33 @@ void handle_orchestrate(int fd, const HttpRequest& req,
                 reused_user_id = prior.back().id;
                 prior.pop_back();
             }
+            std::vector<int64_t> hist_ids;
             conv_history.reserve(prior.size());
+            hist_ids.reserve(prior.size());
             for (const auto& pm : prior) {
                 Message hm;
                 hm.role = pm.role;
                 hm.content = pm.content;
                 conv_history.push_back(std::move(hm));
+                hist_ids.push_back(pm.id);
+            }
+            // Restore any saved compaction summary covering older turns beyond
+            // the 100-message tail so long threads retain earlier facts.
+            try {
+                const std::string blob =
+                    tenants.get_conversation_compaction_json(tenant.id, conversation_id);
+                if (!blob.empty()) {
+                    auto parsed = json_parse(blob);
+                    CompactionState st = compaction_from_json(parsed.get());
+                    if (!st.summary.empty()) {
+                        const CompactionConfig ccfg = compaction_config_from_env();
+                        remap_compaction_onto_history(
+                            st, conv_history, ccfg.keep_messages, &hist_ids);
+                        conv_history = build_model_messages(conv_history, st);
+                    }
+                }
+            } catch (...) {
+                // Best-effort compaction summary restore.
             }
             if (reused_user_id > 0) {
                 prepared_user_message_id = reused_user_id;
@@ -9912,15 +9961,14 @@ void handle_orchestrate(int fd, const HttpRequest& req,
     }
 
     try {
-        std::atomic<int> stream_seq{1};
         core::TurnOptions topts;
         topts.stream = true;
         topts.cancel = cancel_token;
-        if (sandbox_mgr) {
-            std::string ws_root = sandbox_mgr->ensure_workspace(tenant.id);
-            if (!ws_root.empty()) topts.workspace_root = std::move(ws_root);
+        topts.user_parts = std::move(message_parts);
+        if (!tenant_workspace_root.empty()) {
+            topts.workspace_root = tenant_workspace_root;
         }
-        topts.on_event = [&emit, &stream_seq, &agent_id](const core::RuntimeEvent& ev) {
+        topts.on_event = [&emit, &agent_id](const core::RuntimeEvent& ev) {
             switch (ev.kind) {
                 case core::RuntimeEvent::Kind::IntentRouted: {
                     auto p = jobj();
@@ -9960,7 +10008,7 @@ void handle_orchestrate(int fd, const HttpRequest& req,
                     auto& m = p->as_object_mut();
                     m["agent"]     = jstr(ev.agent_id);
                     m["model"]     = jstr(ev.model);
-                    m["stream_id"] = jnum(static_cast<double>(stream_seq.load()));
+                    m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
                     m["depth"]     = jnum(static_cast<double>(ev.depth));
                     emit("stream_start", p);
                     break;
@@ -9969,7 +10017,7 @@ void handle_orchestrate(int fd, const HttpRequest& req,
                     auto p = jobj();
                     auto& m = p->as_object_mut();
                     m["agent"]     = jstr(ev.agent_id);
-                    m["stream_id"] = jnum(static_cast<double>(stream_seq.load()));
+                    m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
                     m["depth"]     = jnum(static_cast<double>(ev.depth));
                     m["delta"]     = jstr(ev.text);
                     emit("text", p);
@@ -9979,7 +10027,7 @@ void handle_orchestrate(int fd, const HttpRequest& req,
                     auto p = jobj();
                     auto& m = p->as_object_mut();
                     m["agent"]     = jstr(ev.agent_id);
-                    m["stream_id"] = jnum(static_cast<double>(stream_seq.load()));
+                    m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
                     m["depth"]     = jnum(static_cast<double>(ev.depth));
                     m["delta"]     = jstr(ev.text);
                     emit("thinking", p);
@@ -9988,12 +10036,13 @@ void handle_orchestrate(int fd, const HttpRequest& req,
                 case core::RuntimeEvent::Kind::ToolStart: {
                     auto p = jobj();
                     auto& m = p->as_object_mut();
-                    m["agent"] = jstr(ev.agent_id);
-                    m["depth"] = jnum(static_cast<double>(ev.depth));
-                    m["phase"] = jstr("started");
-                    m["id"]    = jstr(ev.tool_call_id);
-                    m["tool"]  = jstr(ev.tool_name);
-                    m["args"]  = jstr(ev.tool_args);
+                    m["agent"]     = jstr(ev.agent_id);
+                    m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
+                    m["depth"]     = jnum(static_cast<double>(ev.depth));
+                    m["phase"]     = jstr("started");
+                    m["id"]        = jstr(ev.tool_call_id);
+                    m["tool"]      = jstr(ev.tool_name);
+                    m["args"]      = jstr(ev.tool_args);
                     emit("tool_call", p);
                     break;
                 }
@@ -10001,6 +10050,7 @@ void handle_orchestrate(int fd, const HttpRequest& req,
                     auto p = jobj();
                     auto& m = p->as_object_mut();
                     m["agent"]          = jstr(ev.agent_id);
+                    m["stream_id"]      = jnum(static_cast<double>(ev.stream_id));
                     m["depth"]          = jnum(static_cast<double>(ev.depth));
                     m["phase"]          = jstr("finished");
                     m["id"]             = jstr(ev.tool_call_id);
@@ -10013,10 +10063,23 @@ void handle_orchestrate(int fd, const HttpRequest& req,
                     break;
                 }
                 case core::RuntimeEvent::Kind::TurnEnd: {
+                    if (ev.input_tokens > 0 || ev.output_tokens > 0 || ev.has_cost) {
+                        auto tp = jobj();
+                        auto& tm = tp->as_object_mut();
+                        tm["agent"]         = jstr(ev.agent_id);
+                        tm["model"]         = jstr(ev.model);
+                        tm["stream_id"]     = jnum(static_cast<double>(ev.stream_id));
+                        tm["depth"]         = jnum(static_cast<double>(ev.depth));
+                        tm["input_tokens"]  = jnum(static_cast<double>(ev.input_tokens));
+                        tm["output_tokens"] = jnum(static_cast<double>(ev.output_tokens));
+                        if (ev.has_cost) tm["cost_usd"] = jnum(ev.cost_usd);
+                        emit("token_usage", tp);
+                    }
                     auto p = jobj();
                     auto& m = p->as_object_mut();
                     m["agent"]     = jstr(ev.agent_id);
-                    m["stream_id"] = jnum(static_cast<double>(stream_seq.fetch_add(1)));
+                    m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
+                    m["depth"]     = jnum(static_cast<double>(ev.depth));
                     m["ok"]        = jbool(ev.ok);
                     m["status"]    = jstr(ev.ok ? "ok" : "failed");
                     emit("stream_end", p);
@@ -10031,17 +10094,6 @@ void handle_orchestrate(int fd, const HttpRequest& req,
             conversation_id > 0 ? &conv_history : nullptr,
             requested,
             topts);
-
-        if (res.input_tokens > 0 || res.output_tokens > 0 || res.has_cost) {
-            auto tp = jobj();
-            auto& tm = tp->as_object_mut();
-            tm["agent"]         = jstr(res.agent_id);
-            tm["model"]         = jstr(res.model);
-            tm["input_tokens"]  = jnum(static_cast<double>(res.input_tokens));
-            tm["output_tokens"] = jnum(static_cast<double>(res.output_tokens));
-            if (res.has_cost) tm["cost_usd"] = jnum(res.cost_usd);
-            emit("token_usage", tp);
-        }
 
         const bool tenant_revoked = !refresh_active_tenant(tenants, tenant);
 
@@ -10135,6 +10187,18 @@ void handle_orchestrate(int fd, const HttpRequest& req,
 
 void set_tool_conversation_tls(int64_t conversation_id) {
     g_tls_tool_conversation_id = conversation_id;
+}
+
+SearchInvoker make_search_invoker(const ApiServerOptions& opts) {
+    return make_search_invoker_callback(opts);
+}
+
+MCPInvoker make_mcp_invoker(
+    const ApiServerOptions& opts,
+    const std::function<void(const std::string&)>& log_error) {
+    auto mgr = make_mcp_manager(opts, log_error);
+    if (!mgr || mgr->server_names().empty()) return nullptr;
+    return make_mcp_invoker_callback(std::move(mgr));
 }
 
 void wire_orchestrator_tools(Orchestrator& orch,

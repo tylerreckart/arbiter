@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -39,7 +40,7 @@ void cmd_api(int port, const std::string& bind, bool verbose,
              bool allow_host_exec = false);
 void cmd_oneshot(const std::string& agent_id, const std::string& msg,
                  const std::string& model_override = {},
-                 bool allow_host_exec = false,
+                 std::optional<bool> allow_host_exec = std::nullopt,
                  const std::string& workspace_root = {});
 
 // Interactive TUI/REPL.  `exec_allowed` gates /exec; `theme_override` selects

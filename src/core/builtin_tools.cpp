@@ -110,62 +110,68 @@ ToolResult handle_read_file(const JsonValue& args,
 
 void register_builtin_tools(ToolRegistry& registry,
                             const BuiltinToolsConfig& cfg) {
-    registry.register_tool(
-        ToolDefinition{
-            "read_file",
-            "Read a UTF-8 file inside the workspace, with optional 1-based line offset and line limit.",
-            R"({"type":"object","properties":{"path":{"type":"string","description":"Relative path within the workspace"},"offset":{"type":"integer","description":"1-based starting line number"},"limit":{"type":"integer","description":"Maximum number of lines to return"}},"required":["path"]})",
-        },
-        [max_bytes = cfg.max_read_bytes](const JsonValue& args, const ToolContext& ctx) {
-            return handle_read_file(args, ctx, max_bytes);
-        });
+    if (cfg.allow_fs_read) {
+        registry.register_tool(
+            ToolDefinition{
+                "read_file",
+                "Read a UTF-8 file inside the workspace, with optional 1-based line offset and line limit.",
+                R"({"type":"object","properties":{"path":{"type":"string","description":"Relative path within the workspace"},"offset":{"type":"integer","description":"1-based starting line number"},"limit":{"type":"integer","description":"Maximum number of lines to return"}},"required":["path"]})",
+            },
+            [max_bytes = cfg.max_read_bytes](const JsonValue& args, const ToolContext& ctx) {
+                return handle_read_file(args, ctx, max_bytes);
+            });
+    }
 
-    registry.register_tool(
-        ToolDefinition{
-            "write_file",
-            "Write or overwrite a file inside the workspace, creating parent directories as needed.",
-            R"({"type":"object","properties":{"path":{"type":"string","description":"Relative path within the workspace"},"content":{"type":"string","description":"Full file contents to write"}},"required":["path","content"]})",
-        },
-        [cfg](const JsonValue& args, const ToolContext& ctx) -> ToolResult {
-            const std::string path = args.get_string("path");
-            if (path.empty()) return {false, "ERR: write_file requires 'path'", {}};
-            auto content_val = args.get("content");
-            if (!content_val || !content_val->is_string()) {
-                return {false, "ERR: write_file requires string 'content'", {}};
-            }
-            const std::string& content = content_val->as_string();
-
-            if (const auto& confirm = pick_confirm(ctx, cfg)) {
-                ConfirmRequest req;
-                req.action = "write";
-                req.target = path;
-                req.summary = std::to_string(content.size()) + " bytes";
-                req.preview_lines = preview_lines_of(content);
-                if (!confirm(req)) {
-                    return {false, "ERR: user declined write to " + path, {}};
+    if (cfg.allow_fs_read || cfg.write_interceptor) {
+        registry.register_tool(
+            ToolDefinition{
+                "write_file",
+                "Write or overwrite a file inside the workspace, creating parent directories as needed.",
+                R"({"type":"object","properties":{"path":{"type":"string","description":"Relative path within the workspace"},"content":{"type":"string","description":"Full file contents to write"}},"required":["path","content"]})",
+            },
+            [cfg](const JsonValue& args, const ToolContext& ctx) -> ToolResult {
+                const std::string path = args.get_string("path");
+                if (path.empty()) return {false, "ERR: write_file requires 'path'", {}};
+                auto content_val = args.get("content");
+                if (!content_val || !content_val->is_string()) {
+                    return {false, "ERR: write_file requires string 'content'", {}};
                 }
-            }
+                const std::string& content = content_val->as_string();
 
-            const std::string res = cfg.write_interceptor
-                ? cfg.write_interceptor(path, content)
-                : cmd_write(path, content, ctx.workspace_root);
-            return {!result_is_error(res), res, {}};
-        });
+                if (const auto& confirm = pick_confirm(ctx, cfg)) {
+                    ConfirmRequest req;
+                    req.action = "write";
+                    req.target = path;
+                    req.summary = std::to_string(content.size()) + " bytes";
+                    req.preview_lines = preview_lines_of(content);
+                    if (!confirm(req)) {
+                        return {false, "ERR: user declined write to " + path, {}};
+                    }
+                }
 
-    registry.register_tool(
-        ToolDefinition{
-            "list_files",
-            "List the directory tree of the workspace or a relative subdirectory.",
-            R"({"type":"object","properties":{"path":{"type":"string","description":"Optional relative subdirectory"},"max_depth":{"type":"integer","description":"Maximum directory nesting depth"}}})",
-        },
-        [](const JsonValue& args, const ToolContext& ctx) -> ToolResult {
-            const std::string rel = args.get_string("path");
-            WorkspaceMapOptions opts;
-            int depth = args.get_int("max_depth", opts.max_depth);
-            if (depth > 0 && depth <= 16) opts.max_depth = depth;
-            const std::string res = cmd_map(ctx.workspace_root, rel, opts);
-            return {!result_is_error(res), res, {}};
-        });
+                const std::string res = cfg.write_interceptor
+                    ? cfg.write_interceptor(path, content)
+                    : cmd_write(path, content, ctx.workspace_root);
+                return {!result_is_error(res), res, {}};
+            });
+    }
+
+    if (cfg.allow_fs_read) {
+        registry.register_tool(
+            ToolDefinition{
+                "list_files",
+                "List the directory tree of the workspace or a relative subdirectory.",
+                R"({"type":"object","properties":{"path":{"type":"string","description":"Optional relative subdirectory"},"max_depth":{"type":"integer","description":"Maximum directory nesting depth"}}})",
+            },
+            [](const JsonValue& args, const ToolContext& ctx) -> ToolResult {
+                const std::string rel = args.get_string("path");
+                WorkspaceMapOptions opts;
+                int depth = args.get_int("max_depth", opts.max_depth);
+                if (depth > 0 && depth <= 16) opts.max_depth = depth;
+                const std::string res = cmd_map(ctx.workspace_root, rel, opts);
+                return {!result_is_error(res), res, {}};
+            });
+    }
 
     if (cfg.allow_host_exec || cfg.exec_invoker) {
         registry.register_tool(

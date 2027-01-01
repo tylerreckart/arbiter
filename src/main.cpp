@@ -144,7 +144,7 @@ int main(int argc, char* argv[]) {
         if (arg1 == "--send" || arg1 == "send") {
             std::string model_override;
             std::string workspace_root;
-            bool allow_host_exec = false;
+            std::optional<bool> allow_host_exec;
             std::vector<std::string> positional;
             for (int i = 2; i < argc; ) {
                 std::string k = argv[i];

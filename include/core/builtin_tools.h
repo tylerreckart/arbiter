@@ -17,6 +17,7 @@ struct BuiltinToolsConfig {
     MCPInvoker       mcp_invoker;        // MCP tool bridge (registers "mcp_call")
     ConfirmFn        confirm;            // default approval gate if ToolContext::confirm is null
 
+    bool        allow_fs_read   = true;  // registers "read_file" and "list_files" (disable in multi-tenant API without sandbox workspace)
     bool        allow_host_exec = true;  // registers "exec" when true or exec_invoker is set
     bool        allow_fetch     = true;  // registers "fetch_url" (SSRF-guarded)
     std::size_t max_read_bytes  = 64 * 1024;

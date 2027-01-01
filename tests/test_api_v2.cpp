@@ -22,6 +22,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -169,7 +170,9 @@ struct TestHarness {
     TenantStore::CreatedTenant tenant;
     std::unique_ptr<ApiServer> server;
 
-    TestHarness(const char* tag, ApiClient::ScriptedTransport transport)
+    TestHarness(const char* tag,
+                ApiClient::ScriptedTransport transport,
+                std::function<void(ApiServerOptions&)> configure = nullptr)
         : dir(tag) {
         store.open((dir.path / "tenants.db").string());
         tenant = store.create_tenant("v2-test");
@@ -182,6 +185,7 @@ struct TestHarness {
         opts.scripted_transport = std::move(transport);
         fs::create_directories(opts.agents_dir);
         fs::create_directories(opts.memory_root);
+        if (configure) configure(opts);
 
         server = std::make_unique<ApiServer>(std::move(opts), store);
         server->start();
@@ -496,4 +500,267 @@ TEST_CASE("POST /v1/conversations/:id/messages hydrates prior history across tur
     REQUIRE(msgs != nullptr);
     REQUIRE(msgs->is_array());
     CHECK(msgs->as_array().size() == 4);
+}
+
+TEST_CASE("HTTP API blocks host read_file/list_files without sandbox workspace") {
+    std::atomic<int> call_num{0};
+    bool saw_read_tool = false;
+    bool saw_list_tool = false;
+    std::string tool_error_output;
+    TestHarness h("no_fs_read", [&](const ApiRequest& req, bool, const StreamCallback* cb) {
+        int n = call_num.fetch_add(1);
+        ApiResponse r;
+        r.ok = true;
+        if (n == 0) {
+            for (const auto& t : req.tools) {
+                if (t.name == "read_file") saw_read_tool = true;
+                if (t.name == "list_files") saw_list_tool = true;
+            }
+            // Even if a model attempts to hallucinate a read_file call, registry must reject it.
+            ToolCall tc;
+            tc.id = "call_r1";
+            tc.name = "read_file";
+            tc.arguments = R"({"path":"CMakeLists.txt"})";
+            r.tool_calls.push_back(std::move(tc));
+            return r;
+        }
+        for (const auto& m : req.messages) {
+            if (m.role == "tool" && m.tool_call_id == "call_r1") {
+                tool_error_output = m.content;
+            }
+        }
+        r.content = "Denied.";
+        if (cb && *cb) (*cb)(r.content);
+        return r;
+    });
+
+    auto resp = http_request(h.port(), "POST", "/v1/orchestrate", h.token(), R"({
+        "agent": "reader",
+        "message": "Read CMakeLists.txt",
+        "agent_def": {
+            "version": 2,
+            "id": "reader",
+            "model": "openai/gpt-4o",
+            "tools": ["read_file", "list_files", "write_file"]
+        }
+    })");
+    REQUIRE(resp.status == 200);
+    CHECK(saw_read_tool == false);
+    CHECK(saw_list_tool == false);
+    CHECK(tool_error_output.find("ERR:") == 0);
+}
+
+TEST_CASE("HTTP API with --allow-host-exec still blocks destructive commands and pipelines") {
+    std::atomic<int> call_num{0};
+    std::string pipe_out;
+    std::string safe_out;
+    TestHarness h(
+        "host_exec_gate",
+        [&](const ApiRequest& req, bool, const StreamCallback* cb) {
+            int n = call_num.fetch_add(1);
+            ApiResponse r;
+            r.ok = true;
+            if (n == 0) {
+                ToolCall t1;
+                t1.id = "call_pipe";
+                t1.name = "exec";
+                t1.arguments = R"({"command":"echo secret | cat"})";
+                r.tool_calls.push_back(std::move(t1));
+
+                ToolCall t2;
+                t2.id = "call_safe";
+                t2.name = "exec";
+                t2.arguments = R"({"command":"echo safe-ok"})";
+                r.tool_calls.push_back(std::move(t2));
+                return r;
+            }
+            for (const auto& m : req.messages) {
+                if (m.role == "tool" && m.tool_call_id == "call_pipe") pipe_out = m.content;
+                if (m.role == "tool" && m.tool_call_id == "call_safe") safe_out = m.content;
+            }
+            r.content = "Checked.";
+            if (cb && *cb) (*cb)(r.content);
+            return r;
+        },
+        [](ApiServerOptions& o) {
+            o.host_exec_enabled = true;
+            o.exec_disabled = false;
+        });
+
+    auto resp = http_request(h.port(), "POST", "/v1/orchestrate", h.token(), R"({
+        "agent": "runner",
+        "message": "Run commands",
+        "agent_def": {
+            "version": 2,
+            "id": "runner",
+            "model": "openai/gpt-4o",
+            "tools": ["exec"]
+        }
+    })");
+    REQUIRE(resp.status == 200);
+    CHECK(pipe_out.find("ERR:") == 0);
+    CHECK(safe_out.find("safe-ok") != std::string::npos);
+}
+
+TEST_CASE("PATCH /v1/agents/:id accepts agent_def omitting duplicate id") {
+    TestHarness h("patch_no_id", [](const ApiRequest&, bool, const StreamCallback*) {
+        ApiResponse r;
+        r.ok = true;
+        return r;
+    });
+
+    auto created = http_request(h.port(), "POST", "/v1/agents", h.token(), R"({
+        "agent_def": {
+            "version": 2,
+            "id": "coder",
+            "description": "v1 desc",
+            "model": "openai/gpt-4o",
+            "tools": ["write_file"]
+        }
+    })");
+    REQUIRE(created.status == 201);
+
+    auto patched = http_request(h.port(), "PATCH", "/v1/agents/coder", h.token(), R"({
+        "agent_def": {
+            "version": 2,
+            "description": "updated desc",
+            "model": "openai/gpt-4o-mini",
+            "tools": ["write_file"]
+        }
+    })");
+    REQUIRE(patched.status == 200);
+    auto pj = json_parse(patched.body);
+    REQUIRE(pj != nullptr);
+    CHECK(pj->get_string("id", "") == "coder");
+    CHECK(pj->get_string("description", "") == "updated desc");
+    CHECK(pj->get_string("model", "") == "openai/gpt-4o-mini");
+}
+
+TEST_CASE("POST /v1/orchestrate forwards multimodal image parts to provider") {
+    bool saw_image_part = false;
+    std::string seen_media_type;
+    std::string seen_data;
+    TestHarness h("images", [&](const ApiRequest& req, bool, const StreamCallback* cb) {
+        if (!req.messages.empty()) {
+            for (const auto& p : req.messages.back().parts) {
+                if (p.kind == ContentPart::IMAGE) {
+                    saw_image_part = true;
+                    seen_media_type = p.media_type;
+                    seen_data = p.image_data;
+                }
+            }
+        }
+        ApiResponse r;
+        r.ok = true;
+        r.content = "I see the image.";
+        if (cb && *cb) (*cb)(r.content);
+        return r;
+    });
+
+    auto resp = http_request(h.port(), "POST", "/v1/orchestrate", h.token(), R"({
+        "model": "openai/gpt-4o",
+        "message": [
+            {"type": "text", "text": "What is in this picture?"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+        ]
+    })");
+    REQUIRE(resp.status == 200);
+    CHECK(saw_image_part == true);
+    CHECK(seen_media_type == "image/png");
+    CHECK(seen_data == "iVBORw0KGgo=");
+}
+
+TEST_CASE("Resumed conversation restores saved compaction summary in v2 history") {
+    bool saw_compaction_summary = false;
+    TestHarness h("compaction", [&](const ApiRequest& req, bool, const StreamCallback* cb) {
+        for (const auto& m : req.messages) {
+            if (m.content.find("ALPHA-FACT-9876") != std::string::npos) {
+                saw_compaction_summary = true;
+            }
+        }
+        ApiResponse r;
+        r.ok = true;
+        r.content = "Remembered ALPHA-FACT-9876.";
+        if (cb && *cb) (*cb)(r.content);
+        return r;
+    });
+
+    auto conv_resp = http_request(h.port(), "POST", "/v1/conversations", h.token(),
+                                  R"({"agent":"auto","title":"long thread"})");
+    REQUIRE((conv_resp.status == 200 || conv_resp.status == 201));
+    int64_t cid = static_cast<int64_t>(json_parse(conv_resp.body)->get_number("id", 0.0));
+    REQUIRE(cid > 0);
+
+    h.store.set_conversation_compaction_json(
+        h.tenant.tenant.id, cid,
+        R"({"summary":"Prior decisions: ALPHA-FACT-9876.","covered_until":0,"generation":1})");
+
+    auto resp = http_request(h.port(), "POST",
+                             "/v1/conversations/" + std::to_string(cid) + "/messages",
+                             h.token(),
+                             R"({"message":"What was the alpha fact?","model":"openai/gpt-4o"})");
+    REQUIRE(resp.status == 200);
+    CHECK(saw_compaction_summary == true);
+}
+
+TEST_CASE("Parallel spawn_parallel agents emit distinct stream_ids and stamp tool_call + token_usage") {
+    std::atomic<int> call_num{0};
+    TestHarness h("parallel_sids", [&](const ApiRequest& req, bool, const StreamCallback* cb) {
+        int n = call_num.fetch_add(1);
+        ApiResponse r;
+        r.ok = true;
+        r.input_tokens = 12;
+        r.output_tokens = 8;
+        if (n == 0) {
+            ToolCall tc;
+            tc.id = "call_par";
+            tc.name = "spawn_parallel";
+            tc.arguments = R"({"tasks":[{"task":"subtask A"},{"task":"subtask B"}]})";
+            r.tool_calls.push_back(std::move(tc));
+            return r;
+        }
+        r.content = "Done #" + std::to_string(n);
+        if (cb && *cb) (*cb)(r.content);
+        return r;
+    });
+
+    auto resp = http_request(h.port(), "POST", "/v1/orchestrate", h.token(), R"({
+        "agent": "lead",
+        "message": "Run two parallel tasks",
+        "agent_def": {
+            "version": 2,
+            "id": "lead",
+            "model": "openai/gpt-4o",
+            "tools": ["spawn_parallel"]
+        }
+    })");
+    REQUIRE(resp.status == 200);
+    auto frames = parse_sse(resp.body);
+
+    std::vector<int> start_ids;
+    std::vector<int> end_ids;
+    int tool_calls_with_sid = 0;
+    int token_usage_with_sid = 0;
+    for (const auto& f : frames) {
+        if (!f.data) continue;
+        if (f.event == "stream_start") {
+            start_ids.push_back(f.data->get_int("stream_id", -1));
+        } else if (f.event == "stream_end") {
+            end_ids.push_back(f.data->get_int("stream_id", -1));
+        } else if (f.event == "tool_call") {
+            if (f.data->get_int("stream_id", -1) >= 1) tool_calls_with_sid++;
+        } else if (f.event == "token_usage") {
+            if (f.data->get_int("stream_id", -1) >= 1) token_usage_with_sid++;
+        }
+    }
+
+    // Lead + 2 parallel children = 3 distinct stream_ids, each ended once.
+    REQUIRE(start_ids.size() == 3);
+    REQUIRE(end_ids.size() == 3);
+    std::sort(start_ids.begin(), start_ids.end());
+    std::sort(end_ids.begin(), end_ids.end());
+    CHECK(start_ids == end_ids);
+    CHECK(std::unique(start_ids.begin(), start_ids.end()) == start_ids.end());
+    CHECK(tool_calls_with_sid >= 2);   // started + finished for spawn_parallel
+    CHECK(token_usage_with_sid == 3);  // lead + 2 parallel children
 }
