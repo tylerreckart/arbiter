@@ -43,7 +43,6 @@ arbiter --help                             Print built-in help
 - [`--api`](api.md) — the HTTP server mode: flags, behaviour, links to the endpoint docs.
 - [`--connect`](connect.md) — thin-client TUI against a remote `--api` instance.
 - [Tenant admin](tenants.md) — managing `--api` bearer tokens.
-- [A2A agents](a2a-agents.md) — outbound remote-agent registry + the `/a2a` slash command.
 - [Environment](environment.md) — every env var arbiter reads, what overrides what.
 
 ## Choosing a mode

@@ -780,65 +780,6 @@ TEST_CASE("POST /v1/advise/gate returns 410 Gone in v2") {
     CHECK(j->get_string("error", "").find("removed") != std::string::npos);
 }
 
-TEST_CASE("A2A message/send and message/stream run on v2 CoreRuntime") {
-    TestHarness h("a2a_v2", [](const ApiRequest&, bool, const StreamCallback* cb) {
-        ApiResponse r;
-        r.ok = true;
-        r.content = "Hello from v2 A2A agent.";
-        r.input_tokens = 11;
-        r.output_tokens = 7;
-        if (cb && *cb) (*cb)(r.content);
-        return r;
-    });
-
-    auto created = http_request(h.port(), "POST", "/v1/agents", h.token(), R"({
-        "version": 2,
-        "id": "helper",
-        "description": "Helpful A2A specialist",
-        "model": "openai/gpt-4o",
-        "tools": []
-    })");
-    REQUIRE(created.status == 201);
-
-    // 1. Synchronous message/send
-    auto send_resp = http_request(h.port(), "POST", "/v1/a2a/agents/helper", h.token(), R"({
-        "jsonrpc": "2.0",
-        "id": "req-1",
-        "method": "message/send",
-        "params": {
-            "message": {
-                "role": "user",
-                "messageId": "m-1",
-                "parts": [{"kind": "text", "text": "ping"}]
-            }
-        }
-    })");
-    REQUIRE(send_resp.status == 200);
-    auto send_j = json_parse(send_resp.body);
-    REQUIRE(send_j != nullptr);
-    auto res = send_j->get("result");
-    REQUIRE(res != nullptr);
-    CHECK(res->get("status")->get_string("state", "") == "completed");
-    CHECK(send_resp.body.find("Hello from v2 A2A agent.") != std::string::npos);
-
-    // 2. Streaming message/stream
-    auto stream_resp = http_request(h.port(), "POST", "/v1/a2a/agents/helper", h.token(), R"({
-        "jsonrpc": "2.0",
-        "id": "req-2",
-        "method": "message/stream",
-        "params": {
-            "message": {
-                "role": "user",
-                "messageId": "m-2",
-                "parts": [{"kind": "text", "text": "ping stream"}]
-            }
-        }
-    })");
-    REQUIRE(stream_resp.status == 200);
-    CHECK(stream_resp.body.find("Hello from v2 A2A agent.") != std::string::npos);
-    CHECK(stream_resp.body.find("\"state\":\"completed\"") != std::string::npos);
-}
-
 TEST_CASE("Conversation turn executes native v2 domain tools and persists to REST surfaces") {
     std::atomic<int> call_num{0};
     TestHarness h("domain_tools", [&](const ApiRequest& req, bool, const StreamCallback* cb) {

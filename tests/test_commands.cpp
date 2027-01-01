@@ -1051,7 +1051,6 @@ TEST_CASE("/parallel from a sub-agent caller reaches the invoker") {
         /*artifact_writer=*/nullptr,
         /*artifact_reader=*/nullptr,
         /*artifact_lister=*/nullptr,
-        /*a2a_invoker=*/nullptr,
         /*scheduler_invoker=*/nullptr,
         /*todo_invoker=*/nullptr,
         /*lesson_invoker=*/nullptr,
@@ -1325,7 +1324,6 @@ TEST_CASE("sandboxed exec skips confirm for safe commands") {
         /*artifact_writer=*/nullptr,
         /*artifact_reader=*/nullptr,
         /*artifact_lister=*/nullptr,
-        /*a2a_invoker=*/nullptr,
         /*scheduler_invoker=*/nullptr,
         /*todo_invoker=*/nullptr,
         /*lesson_invoker=*/nullptr,
@@ -1439,7 +1437,6 @@ TEST_CASE("capability denial still emits Started then Finished pairing") {
         /*artifact_writer=*/nullptr,
         /*artifact_reader=*/nullptr,
         /*artifact_lister=*/nullptr,
-        /*a2a_invoker=*/nullptr,
         /*scheduler_invoker=*/nullptr,
         /*todo_invoker=*/nullptr,
         /*lesson_invoker=*/nullptr,
@@ -1485,7 +1482,6 @@ TEST_CASE("capability gate denies /todo /schedule /lesson /advise without warran
             /*artifact_writer=*/nullptr,
             /*artifact_reader=*/nullptr,
             /*artifact_lister=*/nullptr,
-            /*a2a_invoker=*/nullptr,
             /*scheduler_invoker=*/nullptr,
             /*todo_invoker=*/nullptr,
             /*lesson_invoker=*/nullptr,
@@ -1548,7 +1544,6 @@ TEST_CASE("capability gate allows /todo /schedule /lesson /advise with explicit 
             /*artifact_writer=*/nullptr,
             /*artifact_reader=*/nullptr,
             /*artifact_lister=*/nullptr,
-            /*a2a_invoker=*/nullptr,
             /*scheduler_invoker=*/sched_inv,
             /*todo_invoker=*/todo_inv,
             /*lesson_invoker=*/lesson_inv,
@@ -1647,7 +1642,7 @@ TEST_CASE("execute_agent_commands /map uses workspace_root_provider") {
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nullptr, {}, nullptr, provider);
+        {}, nullptr, provider);
 
     CHECK(out.find("[/map]") != std::string::npos);
     CHECK(out.find("hello.txt") != std::string::npos);
@@ -1661,7 +1656,7 @@ TEST_CASE("execute_agent_commands /map uses workspace_root_provider") {
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nullptr, {}, nullptr, empty_provider);
+        {}, nullptr, empty_provider);
     CHECK(err_out.find("ERR: conversation workspace unavailable") !=
           std::string::npos);
 
@@ -1688,7 +1683,7 @@ TEST_CASE("execute_agent_commands gates /map on capabilities") {
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nullptr, caps, nullptr, provider);
+        caps, nullptr, provider);
     CHECK(out.find("ERR:") != std::string::npos);
     CHECK(out.find("x.txt") == std::string::npos);
 
@@ -1699,7 +1694,7 @@ TEST_CASE("execute_agent_commands gates /map on capabilities") {
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         false, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
         nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nullptr, caps, nullptr, provider);
+        caps, nullptr, provider);
     CHECK(allowed.find("[/map]") != std::string::npos);
     CHECK(allowed.find("x.txt") != std::string::npos);
 

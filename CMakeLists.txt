@@ -247,13 +247,8 @@ set(ARBITER_SOURCES
     src/mcp/subprocess.cpp
     src/mcp/client.cpp
     src/mcp/manager.cpp
-    src/a2a/types.cpp
-    src/a2a/server.cpp
-    src/a2a/event_translator.cpp
-    src/a2a/sse_reader.cpp
-    src/a2a/http.cpp
-    src/a2a/client.cpp
-    src/a2a/manager.cpp
+    src/remote/sse_reader.cpp
+    src/remote/http.cpp
     src/markdown.cpp
     src/latex_math.cpp
     src/code_highlighter.cpp
@@ -1732,50 +1727,22 @@ if(INDEX_BUILD_TESTS)
     #   • JSON-RPC envelope serialise + parse + error shaping;
     #   • SSE parser handling chunked feeds and field syntax;
     #   • agent-card builder (Constitution → AgentCard);
-    #   • event translator emitting JSON-RPC-wrapped status/artifact frames.
-    # Live conformance against the upstream a2a-tck suite lives outside CMake
-    # — it talks to a running `arbiter --api` and is run manually.
-    add_executable(unit_a2a
-        tests/test_a2a.cpp
-        src/a2a/types.cpp
-        src/a2a/server.cpp
-        src/a2a/event_translator.cpp
-        src/a2a/sse_reader.cpp
-        src/core/agent_spec.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-    )
-    target_include_directories(unit_a2a PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_a2a PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-    )
-    add_test(NAME unit_a2a COMMAND unit_a2a)
-
-    # Unary A2A HTTP body cap.  Separate binary so the in-process unit_a2a
-    # suite stays network-free; this one stands up a loopback server.
-    add_executable(unit_a2a_http
-        tests/test_a2a_http.cpp
-        src/a2a/http.cpp
-        src/a2a/sse_reader.cpp
+    # Unary HTTP transport body cap (shared by `--connect` RemoteApiClient).
+    add_executable(unit_http_transport
+        tests/test_http_transport.cpp
+        src/remote/http.cpp
+        src/remote/sse_reader.cpp
         src/ssrf_guard.cpp
     )
-    target_include_directories(unit_a2a_http PRIVATE
+    target_include_directories(unit_http_transport PRIVATE
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/third_party/doctest
     )
-    target_link_libraries(unit_a2a_http PRIVATE
+    target_link_libraries(unit_http_transport PRIVATE
         CURL::libcurl
         Threads::Threads
     )
-    add_test(NAME unit_a2a_http COMMAND unit_a2a_http)
+    add_test(NAME unit_http_transport COMMAND unit_http_transport)
 
     # Context compaction: model-facing view, cut rules, threshold, session v2.
     add_executable(unit_context_compaction
@@ -1925,7 +1892,7 @@ if(INDEX_BUILD_TESTS)
         tests/test_remote_connect.cpp
         src/remote/connect_config.cpp
         src/remote/sse_turn.cpp
-        src/a2a/sse_reader.cpp
+        src/remote/sse_reader.cpp
         src/stream_renderer.cpp
         src/render_policy.cpp
         src/styled_text.cpp
@@ -1972,8 +1939,8 @@ if(INDEX_BUILD_TESTS)
     add_executable(unit_remote_http
         tests/test_remote_http.cpp
         src/remote/api_client.cpp
-        src/a2a/http.cpp
-        src/a2a/sse_reader.cpp
+        src/remote/http.cpp
+        src/remote/sse_reader.cpp
         src/ssrf_guard.cpp
         src/json.cpp
     )
@@ -2052,13 +2019,6 @@ if(INDEX_BUILD_TESTS)
         src/mcp/subprocess.cpp
         src/mcp/client.cpp
         src/mcp/manager.cpp
-        src/a2a/types.cpp
-        src/a2a/server.cpp
-        src/a2a/event_translator.cpp
-        src/a2a/sse_reader.cpp
-        src/a2a/http.cpp
-        src/a2a/client.cpp
-        src/a2a/manager.cpp
     )
     target_include_directories(unit_api_v2 PRIVATE
         ${CMAKE_SOURCE_DIR}/include
@@ -2093,11 +2053,6 @@ if(INDEX_BUILD_TESTS)
         src/core/domain_tools.cpp
         src/tenant_store.cpp
         src/schedule_parser.cpp
-        src/a2a/types.cpp
-        src/a2a/http.cpp
-        src/a2a/sse_reader.cpp
-        src/a2a/client.cpp
-        src/a2a/manager.cpp
     )
     target_include_directories(unit_core_domain_tools PRIVATE
         ${CMAKE_SOURCE_DIR}/include

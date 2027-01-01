@@ -166,7 +166,7 @@ std::unique_ptr<Pane> ReplSession::make_pane() {
                                   "/kill","/suspend","/resume","/inject",
                                   "/fetch","/attach","/mem","/search","/browse",
                                   "/todo","/schedule","/exec","/diff","/write",
-                                  "/read","/list","/map","/mcp","/a2a","/lesson",
+                                  "/read","/list","/map","/mcp","/lesson",
                                   "/plan","/theme","/verbose","/accept-edits","/prompts",
                                   "/chat","/quit","/help"});
                 }
@@ -195,7 +195,6 @@ std::unique_ptr<Pane> ReplSession::make_pane() {
                 if (cmd == "schedule") return match({"list","cancel","pause","resume"});
                 if (cmd == "chat") return match({"list", "new", "switch", "search", "title", "delete", "purge"});
                 if (cmd == "mcp") return match({"tools","call"});
-                if (cmd == "a2a") return match({"list","call"});
                 if (cmd == "theme") return match(arbiter::tui_list_available_themes(dir));
                 return {};
             });
@@ -360,15 +359,11 @@ core::SessionTurnOptions ReplSession::build_pane_turn_options(
         try { conv_db_id = std::stoll(pane.conversation_id); } catch (...) { conv_db_id = 0; }
     }
     const int64_t tid = conversation_store.tenant_id();
-    const std::string a2a_path = api_opts.a2a_agents_path;
-    topts.register_extra_tools = [this, tid, conv_db_id, a2a_path](core::ToolRegistry& reg) {
+    topts.register_extra_tools = [this, tid, conv_db_id](core::ToolRegistry& reg) {
         core::DomainToolsConfig dcfg;
         dcfg.tenants = &conversation_store.tenant_store();
         dcfg.tenant_id = tid;
         dcfg.conversation_id = conv_db_id;
-        dcfg.a2a_manager = core::load_a2a_manager(a2a_path, [](const std::string& m) {
-            std::fprintf(stderr, "[tui-a2a] %s\n", m.c_str());
-        });
         dcfg.on_todos_changed = [this, tid, conv_db_id]() {
             if (tid <= 0) return;
             TenantStore::TodoFilter f;

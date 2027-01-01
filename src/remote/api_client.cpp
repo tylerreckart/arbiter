@@ -14,7 +14,7 @@ namespace {
 // libcurl write callback for the one-shot DELETE/PATCH handles.  Returning
 // 0 aborts with CURLE_WRITE_ERROR once the unary size cap is hit so a
 // remote without Content-Length cannot grow `body` without bound (GET
-// and POST already go through a2a::http_get / rpc_call).
+// and POST already go through remote::http_get / rpc_call).
 struct BodyBuf {
     std::string* body     = nullptr;
     bool         overflow = false;
@@ -39,7 +39,7 @@ struct CustomHttpResult {
     std::string error;
 };
 
-// One-shot curl for verbs a2a::http does not wrap.  Same TLS / timeout /
+// One-shot curl for verbs remote::http does not wrap.  Same TLS / timeout /
 // user-agent posture as the previous inline DELETE/PATCH blocks, plus
 // the unary size cap (write callback + CURLOPT_MAXFILESIZE_LARGE).
 CustomHttpResult custom_http(const std::string& url,
@@ -115,7 +115,7 @@ std::string json_error_message(const std::string& body) {
     return body;
 }
 
-std::string http_fail(const a2a::HttpResponse& resp, const char* what) {
+std::string http_fail(const remote::HttpResponse& resp, const char* what) {
     if (!resp.error.empty() && resp.status_code == 0) {
         return std::string(what) + ": " + resp.error;
     }
@@ -146,8 +146,8 @@ std::string http_fail(const a2a::HttpResponse& resp, const char* what) {
 RemoteApiClient::RemoteApiClient(RemoteConnectConfig cfg)
     : cfg_(std::move(cfg)) {}
 
-std::vector<a2a::HttpHeader> RemoteApiClient::auth_headers() const {
-    std::vector<a2a::HttpHeader> h;
+std::vector<remote::HttpHeader> RemoteApiClient::auth_headers() const {
+    std::vector<remote::HttpHeader> h;
     if (!cfg_.token.empty()) {
         h.push_back({"Authorization", "Bearer " + cfg_.token});
     }
@@ -187,11 +187,11 @@ RemoteApiClient::conversation_from_json(const JsonValue& v) {
     return e;
 }
 
-a2a::HttpResponse RemoteApiClient::health(long timeout_secs) const {
-    a2a::HttpCallOpts opts;
+remote::HttpResponse RemoteApiClient::health(long timeout_secs) const {
+    remote::HttpCallOpts opts;
     opts.timeout_secs = timeout_secs;
     opts.ssrf_guard = false;
-    return a2a::http_get(url("/v1/health"), /*extra=*/{}, opts);
+    return remote::http_get(url("/v1/health"), /*extra=*/{}, opts);
 }
 
 RemoteBootstrapResult RemoteApiClient::bootstrap() const {
@@ -204,10 +204,10 @@ RemoteBootstrapResult RemoteApiClient::bootstrap() const {
     }
 
     // Auth + conversation probe.
-    a2a::HttpCallOpts opts;
+    remote::HttpCallOpts opts;
     opts.timeout_secs = 15;
     opts.ssrf_guard = false;
-    auto conv_resp = a2a::http_get(url("/v1/conversations?limit=50"),
+    auto conv_resp = remote::http_get(url("/v1/conversations?limit=50"),
                                     auth_headers(), opts);
     if (conv_resp.status_code != 200 || !conv_resp.error.empty()) {
         out.error = http_fail(conv_resp, "conversation probe failed");
@@ -265,12 +265,12 @@ RemoteBootstrapResult RemoteApiClient::bootstrap() const {
 std::vector<ConversationEntry>
 RemoteApiClient::list_conversations(int limit) const {
     std::vector<ConversationEntry> out;
-    a2a::HttpCallOpts opts;
+    remote::HttpCallOpts opts;
     opts.timeout_secs = 15;
     opts.ssrf_guard = false;
     const std::string path =
         "/v1/conversations?limit=" + std::to_string(std::max(1, limit));
-    auto resp = a2a::http_get(url(path), auth_headers(), opts);
+    auto resp = remote::http_get(url(path), auth_headers(), opts);
     if (resp.status_code != 200 || !resp.error.empty()) return out;
     try {
         auto body = json_parse(resp.body);
@@ -294,10 +294,10 @@ std::string RemoteApiClient::create_conversation(std::string* error_out,
     auto& m = body->as_object_mut();
     if (!title.empty()) m["title"] = jstr(title);
     if (!agent_id.empty()) m["agent_id"] = jstr(agent_id);
-    a2a::HttpCallOpts opts;
+    remote::HttpCallOpts opts;
     opts.timeout_secs = 15;
     opts.ssrf_guard = false;
-    auto resp = a2a::rpc_call(url("/v1/conversations"), auth_headers(),
+    auto resp = remote::rpc_call(url("/v1/conversations"), auth_headers(),
                                json_serialize(*body), opts);
     if (resp.status_code != 201 && resp.status_code != 200) {
         if (error_out) *error_out = http_fail(resp, "create conversation failed");
@@ -323,7 +323,7 @@ std::string RemoteApiClient::create_conversation(std::string* error_out,
 
 bool RemoteApiClient::delete_conversation(const std::string& id,
                                            std::string* error_out) const {
-    // a2a::http has no DELETE helper — one-shot curl via custom_http.
+    // remote::http has no DELETE helper — one-shot curl via custom_http.
     auto r = custom_http(url("/v1/conversations/" + id), "DELETE",
                          cfg_.token, /*payload=*/nullptr, /*timeout=*/15);
     if (!r.error.empty()) {
@@ -332,7 +332,7 @@ bool RemoteApiClient::delete_conversation(const std::string& id,
     }
     if (r.status != 200 && r.status != 204) {
         if (error_out) {
-            a2a::HttpResponse fake;
+            remote::HttpResponse fake;
             fake.status_code = r.status;
             fake.body = r.body;
             *error_out = http_fail(fake, "delete conversation failed");
@@ -356,7 +356,7 @@ bool RemoteApiClient::patch_conversation_title(const std::string& id,
     }
     if (r.status != 200) {
         if (error_out) {
-            a2a::HttpResponse fake;
+            remote::HttpResponse fake;
             fake.status_code = r.status;
             fake.body = r.body;
             *error_out = http_fail(fake, "rename conversation failed");
@@ -371,12 +371,12 @@ RemoteApiClient::list_messages(const std::string& conversation_id,
                                 std::string* error_out,
                                 int limit) const {
     std::vector<RemoteMessage> out;
-    a2a::HttpCallOpts opts;
+    remote::HttpCallOpts opts;
     opts.timeout_secs = 30;
     opts.ssrf_guard = false;
     const std::string path = "/v1/conversations/" + conversation_id +
         "/messages?limit=" + std::to_string(std::max(1, limit));
-    auto resp = a2a::http_get(url(path), auth_headers(), opts);
+    auto resp = remote::http_get(url(path), auth_headers(), opts);
     if (resp.status_code != 200 || !resp.error.empty()) {
         if (error_out) *error_out = http_fail(resp, "list messages failed");
         return out;
@@ -410,10 +410,10 @@ RemoteApiClient::list_messages(const std::string& conversation_id,
 std::vector<RemoteAgentInfo>
 RemoteApiClient::list_agents(std::string* error_out) const {
     std::vector<RemoteAgentInfo> out;
-    a2a::HttpCallOpts opts;
+    remote::HttpCallOpts opts;
     opts.timeout_secs = 15;
     opts.ssrf_guard = false;
-    auto resp = a2a::http_get(url("/v1/agents"), auth_headers(), opts);
+    auto resp = remote::http_get(url("/v1/agents"), auth_headers(), opts);
     if (resp.status_code != 200 || !resp.error.empty()) {
         if (error_out) *error_out = http_fail(resp, "list agents failed");
         return out;
@@ -439,11 +439,11 @@ RemoteApiClient::list_agents(std::string* error_out) const {
     return out;
 }
 
-a2a::HttpResponse RemoteApiClient::post_message_stream(
+remote::HttpResponse RemoteApiClient::post_message_stream(
     const std::string& conversation_id,
     const std::string& message,
     std::vector<PromptAttachment> attachments,
-    a2a::SseReader::EventCallback on_event,
+    remote::SseReader::EventCallback on_event,
     std::atomic<bool>& cancel,
     long timeout_secs) const {
     auto body = jobj();
@@ -477,10 +477,10 @@ a2a::HttpResponse RemoteApiClient::post_message_stream(
         }
         body->as_object_mut()["message"] = std::move(parts);
     }
-    a2a::HttpCallOpts opts;
+    remote::HttpCallOpts opts;
     opts.timeout_secs = timeout_secs;
     opts.ssrf_guard = false;
-    return a2a::rpc_stream(
+    return remote::rpc_stream(
         url("/v1/conversations/" + conversation_id + "/messages"),
         auth_headers(),
         json_serialize(*body),
@@ -489,12 +489,12 @@ a2a::HttpResponse RemoteApiClient::post_message_stream(
         opts);
 }
 
-a2a::HttpResponse
+remote::HttpResponse
 RemoteApiClient::cancel_request(const std::string& request_id) const {
-    a2a::HttpCallOpts opts;
+    remote::HttpCallOpts opts;
     opts.timeout_secs = 10;
     opts.ssrf_guard = false;
-    return a2a::rpc_call(
+    return remote::rpc_call(
         url("/v1/requests/" + request_id + "/cancel"),
         auth_headers(),
         "{}",

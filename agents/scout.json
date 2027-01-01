@@ -13,7 +13,6 @@
     "mcp_call",
     "memory",
     "artifact",
-    "a2a_call",
     "spawn_agent",
     "spawn_parallel"
   ],

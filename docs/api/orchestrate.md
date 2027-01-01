@@ -6,8 +6,6 @@ Runs one agent request end-to-end and streams the result as Server-Sent Events. 
 
 For a multi-turn thread that persists user / assistant messages on the server, use [`POST /v1/conversations/:id/messages`](conversations/messages-post.md) — same SSE shape, plus history replay and message persistence.
 
-Spec-compatible Agent2Agent (A2A) clients can call the same agents via [`POST /v1/a2a/agents/:id`](a2a/dispatch.md), which translates between the arbiter event vocabulary and A2A `TaskStatusUpdateEvent` / `TaskArtifactUpdateEvent` frames. See the [A2A concept page](../concepts/a2a.md) for the full mapping.
-
 ## Request
 
 ### Body

@@ -272,9 +272,6 @@ void cmd_api(int port, const std::string& bind, bool verbose,
     // request gets a per-request MCP manager loaded from this file.  See
     // docs/api/concepts/mcp.md for the registry schema.
     opts.mcp_servers_path = dir + "/mcp_servers.json";
-    // A2A registry — same shape as MCP: optional file, per-request
-    // remote-agent manager loaded from it.  See docs/cli/a2a-agents.md.
-    opts.a2a_agents_path  = dir + "/a2a_agents.json";
     // Web search — provider + key from env vars.  Either ARBITER-prefixed
     // (preferred, scoped) or the bare BRAVE_SEARCH_API_KEY (convenience).
     // Without a key, /search returns ERR — agents drop the step and fall
@@ -420,7 +417,6 @@ ApiServerOptions make_cli_api_options(const std::string& config_dir,
         }
     }
     opts.mcp_servers_path = config_dir + "/mcp_servers.json";
-    opts.a2a_agents_path  = config_dir + "/a2a_agents.json";
     if (const char* p = std::getenv("ARBITER_SEARCH_PROVIDER"); p && *p) {
         opts.search_provider = p;
     }
@@ -477,8 +473,8 @@ void cmd_oneshot(const std::string& agent_id, const std::string& msg,
         if (verbose) std::cerr << "[mcp] " << err << "\n";
     });
 
-    // Wire native v2 domain tools (memory, todo, schedule, lesson, artifact,
-    // a2a_call) when a local primary tenant or A2A registry is available.
+    // Wire native v2 domain tools (memory, todo, schedule, lesson, artifact)
+    // when a local primary tenant is available.
     std::unique_ptr<TenantStore> oneshot_store;
     int64_t oneshot_tenant_id = 0;
     {
@@ -497,19 +493,13 @@ void cmd_oneshot(const std::string& agent_id, const std::string& msg,
             }
         }
     }
-    auto oneshot_a2a = core::load_a2a_manager(
-        cli_api_opts.a2a_agents_path,
-        [verbose](const std::string& err) {
-            if (verbose) std::cerr << "[a2a] " << err << "\n";
-        });
-    if ((oneshot_store && oneshot_tenant_id > 0) || oneshot_a2a) {
+    if (oneshot_store && oneshot_tenant_id > 0) {
         TenantStore* store_ptr = oneshot_store.get();
-        opts.register_extra_tools = [store_ptr, oneshot_tenant_id, oneshot_a2a](
+        opts.register_extra_tools = [store_ptr, oneshot_tenant_id](
                                         core::ToolRegistry& reg) {
             core::DomainToolsConfig dcfg;
             dcfg.tenants = store_ptr;
             dcfg.tenant_id = oneshot_tenant_id;
-            dcfg.a2a_manager = oneshot_a2a;
             core::register_domain_tools(reg, dcfg);
         };
     }

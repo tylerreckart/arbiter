@@ -19,7 +19,6 @@ Each endpoint page below uses the same template: **Function**, **Request**, **Re
 - [Structured memory](../concepts/structured-memory.md)
 - [Artifacts](../concepts/artifacts.md)
 - [MCP servers](../concepts/mcp.md)
-- [A2A protocol](../concepts/a2a.md)
 - [Web search](../concepts/search.md)
 - [Voice](../concepts/voice.md)
 - [Data model](../concepts/data-model.md)
@@ -121,11 +120,6 @@ Each endpoint page below uses the same template: **Function**, **Request**, **Re
 - [`GET /v1/runs`](runs/list.md)
 - [`GET /v1/runs/:id`](runs/get.md)
 - [`GET /v1/notifications/stream`](notifications/stream.md)
-
-### A2A protocol
-- [`GET /.well-known/agent-card.json`](a2a/well-known.md)
-- [`GET /v1/a2a/agents/:id/agent-card.json`](a2a/agent-card.md)
-- [`POST /v1/a2a/agents/:id`](a2a/dispatch.md)
 
 ### Admin
 - [`GET /v1/admin/tenants`](admin/tenants-list.md)

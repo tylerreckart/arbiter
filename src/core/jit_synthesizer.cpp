@@ -104,16 +104,16 @@ AgentSpec synthesize_for_intent(const Intent& intent,
     std::vector<std::string> desired;
     if (kind == "research" || kind == "market") {
         desired = {"read_file", "list_files", "fetch_url", "web_search", "mcp_call",
-                   "memory", "artifact", "a2a_call"};
+                   "memory", "artifact"};
     } else if (kind == "review") {
         desired = {"read_file", "list_files", "exec", "memory", "lesson"};
     } else if (kind == "plan" || kind == "multi") {
         desired = {"read_file", "write_file", "list_files", "exec",
                    "spawn_agent", "spawn_parallel", "fetch_url", "web_search",
-                   "memory", "todo", "schedule", "lesson", "artifact", "a2a_call"};
+                   "memory", "todo", "schedule", "lesson", "artifact"};
     } else if (kind == "ops") {
         desired = {"read_file", "write_file", "list_files", "exec",
-                   "memory", "todo", "schedule", "lesson", "a2a_call"};
+                   "memory", "todo", "schedule", "lesson"};
     } else if (kind == "write" || kind == "social") {
         desired = {"read_file", "write_file", "list_files", "fetch_url",
                    "memory", "artifact", "todo"};
@@ -124,7 +124,7 @@ AgentSpec synthesize_for_intent(const Intent& intent,
         // Unknown / general: expose available non-destructive + workspace + domain tools.
         desired = {"read_file", "write_file", "list_files", "exec",
                    "fetch_url", "web_search", "mcp_call",
-                   "memory", "todo", "schedule", "lesson", "artifact", "a2a_call",
+                   "memory", "todo", "schedule", "lesson", "artifact",
                    "spawn_agent", "spawn_parallel"};
     }
 

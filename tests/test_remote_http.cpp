@@ -1,5 +1,5 @@
 // tests/test_remote_http.cpp — Unary DELETE/PATCH body cap for
-// RemoteApiClient (--connect).  GET/POST go through a2a::http; these two
+// RemoteApiClient (--connect).  GET/POST go through remote::http; these two
 // verbs used a one-shot curl write callback that appended unbounded.
 // A loopback server streams past kRemoteHttpMaxBodyBytes; the client
 // must abort and surface a size-limit error instead of buffering it.

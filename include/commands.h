@@ -360,19 +360,6 @@ using SearchInvoker = std::function<std::string(const std::string& query,
 using MCPInvoker = std::function<std::string(const std::string& kind,
                                               const std::string& args)>;
 
-// Bridge to the per-request A2A remote-agent manager.  Drives the
-// agent-facing /a2a slash surface:
-//   /a2a list                — list all configured remote agents
-//   /a2a card <name>         — render one remote agent's card (skills, description)
-//   /a2a call <name> <msg>   — synchronous send_message to a remote agent
-// The callback receives (kind, rest-of-line) and returns the body for
-// the [/a2a ...] tool-result block.  Like MCPInvoker, the orchestrator
-// owns the manager whose state dies with the request.  Without the
-// callback the dispatcher returns ERR explaining /a2a is unavailable
-// in the current context.
-using A2AInvoker = std::function<std::string(const std::string& kind,
-                                              const std::string& args)>;
-
 // Bridge to the agent-scoped lesson store.  Drives /lesson:
 //   /lesson <signature>: <text>           — single-line capture
 //   /lesson <signature>                    — block form for multi-line:
@@ -486,7 +473,6 @@ std::string execute_agent_commands(const std::vector<AgentCommand>& cmds,
                                    ArtifactWriter artifact_writer = nullptr,
                                    ArtifactReader artifact_reader = nullptr,
                                    ArtifactLister artifact_lister = nullptr,
-                                   A2AInvoker     a2a_invoker     = nullptr,
                                    SchedulerInvoker scheduler_invoker = nullptr,
                                    TodoInvoker      todo_invoker      = nullptr,
                                    LessonInvoker    lesson_invoker    = nullptr,

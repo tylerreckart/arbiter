@@ -1,7 +1,6 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
-#include "a2a/manager.h"
 #include "api_client.h"
 #include "core/domain_tools.h"
 #include "core/runtime.h"
@@ -9,17 +8,11 @@
 #include "json.h"
 #include "tenant_store.h"
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
-#include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <string>
-#include <thread>
 #include <vector>
 
 using namespace arbiter;
@@ -55,163 +48,6 @@ ToolResult call_tool(const ToolRegistry& reg,
     ctx.agent_id = agent_id;
     return reg.invoke(tc, {"*"}, ctx);
 }
-
-// Tiny single-threaded loopback HTTP server for testing a2a_call end-to-end.
-class MockA2aServer {
-public:
-    MockA2aServer() {
-        listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-        int opt = 1;
-        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        ::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-        socklen_t len = sizeof(addr);
-        ::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len);
-        port_ = ntohs(addr.sin_port);
-        ::listen(listen_fd_, 8);
-
-        thread_ = std::thread([this]() { serve(); });
-    }
-
-    ~MockA2aServer() {
-        stop_.store(true);
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        if (thread_.joinable()) thread_.join();
-    }
-
-    std::string endpoint_url() const {
-        return "http://127.0.0.1:" + std::to_string(port_) + "/v1/a2a/agents/weather";
-    }
-
-private:
-    void serve() {
-        while (!stop_.load()) {
-            int cfd = ::accept(listen_fd_, nullptr, nullptr);
-            if (cfd < 0) break;
-            handle(cfd);
-            ::close(cfd);
-        }
-    }
-
-    void handle(int cfd) {
-        std::string req;
-        char buf[4096];
-        size_t header_end = std::string::npos;
-        size_t content_len = 0;
-        while (true) {
-            ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            req.append(buf, static_cast<size_t>(n));
-            if (header_end == std::string::npos) {
-                header_end = req.find("\r\n\r\n");
-                if (header_end != std::string::npos) {
-                    const std::string hdrs = req.substr(0, header_end);
-                    auto pos = hdrs.find("Content-Length:");
-                    if (pos == std::string::npos) pos = hdrs.find("content-length:");
-                    if (pos != std::string::npos) {
-                        content_len = static_cast<size_t>(std::stoul(hdrs.substr(pos + 15)));
-                    }
-                }
-            }
-            if (header_end != std::string::npos &&
-                req.size() >= header_end + 4 + content_len) {
-                break;
-            }
-        }
-
-        const std::string body =
-            (header_end != std::string::npos) ? req.substr(header_end + 4) : "";
-        std::string resp_body;
-
-        if (req.rfind("GET ", 0) == 0 && req.find("agent-card.json") != std::string::npos) {
-            resp_body = R"({
-                "protocolVersion": "1.0",
-                "name": "WeatherBot",
-                "description": "Reports weather forecasts",
-                "url": ")" + endpoint_url() + R"(",
-                "version": "1.0.0",
-                "defaultInputModes": ["text"],
-                "defaultOutputModes": ["text"],
-                "capabilities": {"streaming": false},
-                "skills": [{"id": "forecast", "name": "Forecast", "description": "Get forecast"}]
-            })";
-        } else {
-            auto j = json_parse(body);
-            const std::string method = j ? j->get_string("method") : "";
-            auto id_val = j ? j->get("id") : jnum(1);
-            const std::string id_str = id_val ? json_serialize(*id_val) : "1";
-
-            if (method == "message/send") {
-                resp_body = R"({
-                    "jsonrpc": "2.0",
-                    "id": )" + id_str + R"(,
-                    "result": {
-                        "id": "task-42",
-                        "contextId": "ctx-99",
-                        "status": {
-                            "state": "completed",
-                            "message": {
-                                "kind": "message",
-                                "role": "agent",
-                                "messageId": "a-1",
-                                "parts": [{"kind": "text", "text": "Sunny 72F"}]
-                            }
-                        }
-                    }
-                })";
-            } else if (method == "tasks/get") {
-                resp_body = R"({
-                    "jsonrpc": "2.0",
-                    "id": )" + id_str + R"(,
-                    "result": {
-                        "id": "task-42",
-                        "contextId": "ctx-99",
-                        "status": {"state": "completed"},
-                        "artifacts": [{
-                            "artifactId": "art-1",
-                            "parts": [{"kind": "text", "text": "Cached Sunny 72F"}]
-                        }]
-                    }
-                })";
-            } else if (method == "tasks/cancel") {
-                resp_body = R"({
-                    "jsonrpc": "2.0",
-                    "id": )" + id_str + R"(,
-                    "result": {
-                        "id": "task-42",
-                        "contextId": "ctx-99",
-                        "status": {"state": "canceled"}
-                    }
-                })";
-            } else {
-                resp_body = R"({"jsonrpc":"2.0","id":)" + id_str +
-                            R"(,"error":{"code":-32601,"message":"unknown method"}})";
-            }
-        }
-
-        std::string http =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/json\r\n"
-            "Content-Length: " + std::to_string(resp_body.size()) + "\r\n"
-            "Connection: close\r\n\r\n" + resp_body;
-        ssize_t total = 0;
-        while (total < static_cast<ssize_t>(http.size())) {
-            ssize_t w = ::send(cfd, http.data() + total,
-                               http.size() - static_cast<size_t>(total), 0);
-            if (w <= 0) break;
-            total += w;
-        }
-    }
-
-    int listen_fd_ = -1;
-    int port_ = 0;
-    std::atomic<bool> stop_{false};
-    std::thread thread_;
-};
 
 } // namespace
 
@@ -362,7 +198,7 @@ TEST_CASE("todo, schedule, lesson, and artifact tools round-trip cleanly") {
 
     // ── Todo lifecycle ──
     auto ta = call_tool(reg, "todo",
-        R"({"action":"add","subject":"Ship domain tools","description":"Wire all 6 tools"})");
+        R"({"action":"add","subject":"Ship domain tools","description":"Wire all 5 tools"})");
     REQUIRE(ta.ok);
     const int todo_id = json_parse(ta.output)->get_int("id", 0);
     CHECK(todo_id > 0);
@@ -387,7 +223,7 @@ TEST_CASE("todo, schedule, lesson, and artifact tools round-trip cleanly") {
     auto sb = call_tool(reg, "schedule",
         R"({"action":"create","when":"not a real time","message":"hello"})");
     CHECK(!sb.ok);
-    CHECK(sb.output.find("every") != std::string::npos); // help text returned
+    CHECK(sb.output.find("every") != std::string::npos);
 
     auto sc = call_tool(reg, "schedule",
         R"({"action":"create","when":"every day at 09:00","message":"Daily standup summary"})",
@@ -466,74 +302,6 @@ TEST_CASE("todo, schedule, lesson, and artifact tools round-trip cleanly") {
     auto ad = call_tool(reg, "artifact",
         R"({"action":"delete","id":)" + std::to_string(art_id) + "}");
     CHECK(ad.ok);
-}
-
-TEST_CASE("a2a_call tool discovers cards and invokes remote JSON-RPC peers") {
-    MockA2aServer srv;
-    TempDir tmp("a2a");
-    const std::string reg_path = (tmp.path / "a2a_agents.json").string();
-    {
-        std::ofstream f(reg_path);
-        f << R"({"agents":{"weather":{"url":")" << srv.endpoint_url() << R"("}}})";
-    }
-
-    // 1. JSON registry loader loads entries and keeps SSRF protection enabled.
-    auto file_mgr = load_a2a_manager(reg_path);
-    REQUIRE(file_mgr != nullptr);
-    CHECK(file_mgr->has("weather"));
-    {
-        ToolRegistry guarded_reg;
-        DomainToolsConfig gcfg;
-        gcfg.a2a_manager = file_mgr;
-        register_domain_tools(guarded_reg, gcfg);
-        auto blocked = call_tool(guarded_reg, "a2a_call",
-            R"({"action":"send","agent":"weather","message":"hi"})");
-        CHECK(!blocked.ok);
-    }
-
-    // 2. Programmatic manager with ssrf_guard=false exercises full loopback RPC round-trip.
-    auto mgr = std::make_shared<a2a::Manager>(std::vector<a2a::RemoteAgentConfig>{
-        a2a::RemoteAgentConfig{"weather", srv.endpoint_url(), "", /*ssrf_guard=*/false}
-    });
-
-    ToolRegistry reg;
-    DomainToolsConfig cfg;
-    cfg.a2a_manager = mgr;
-    register_domain_tools(reg, cfg);
-
-    CHECK(reg.has("a2a_call"));
-    CHECK(!reg.has("memory")); // tenants was null
-
-    auto listed = call_tool(reg, "a2a_call", R"({"action":"list","include_cards":true})");
-    REQUIRE(listed.ok);
-    auto lj = json_parse(listed.output);
-    REQUIRE(lj != nullptr);
-    CHECK(lj->get_int("count", 0) == 1);
-    auto card = lj->get("agents")->as_array()[0]->get("card");
-    REQUIRE(card != nullptr);
-    CHECK(card->get_string("name") == "WeatherBot");
-
-    auto sent = call_tool(reg, "a2a_call",
-        R"({"action":"send","agent":"weather","message":"Forecast for NYC?"})");
-    REQUIRE(sent.ok);
-    auto sj = json_parse(sent.output);
-    CHECK(sj->get_string("task_id") == "task-42");
-    CHECK(sj->get_string("state") == "completed");
-    CHECK(sj->get_string("text") == "Sunny 72F");
-
-    auto got = call_tool(reg, "a2a_call",
-        R"({"action":"get_task","agent":"weather","task_id":"task-42"})");
-    REQUIRE(got.ok);
-    CHECK(json_parse(got.output)->get_string("text") == "Cached Sunny 72F");
-
-    auto canceled = call_tool(reg, "a2a_call",
-        R"({"action":"cancel_task","agent":"weather","task_id":"task-42"})");
-    REQUIRE(canceled.ok);
-    CHECK(json_parse(canceled.output)->get_string("state") == "canceled");
-
-    auto missing = call_tool(reg, "a2a_call",
-        R"({"action":"send","agent":"ghost","message":"hi"})");
-    CHECK(!missing.ok);
 }
 
 TEST_CASE("CoreRuntime executes native memory and todo tool calls in one turn") {

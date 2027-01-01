@@ -49,7 +49,6 @@ AgentSpec SessionRuntime::make_default_index_spec() {
         "schedule",
         "lesson",
         "artifact",
-        "a2a_call",
         "spawn_agent",
         "spawn_parallel",
         "spawn_pane",
