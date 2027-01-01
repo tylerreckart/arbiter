@@ -520,6 +520,85 @@ TEST_CASE("model_view_char_count counts thinking, tool_calls, and text parts") {
     CHECK(model_view_char_count({m}) == expected);
 }
 
+TEST_CASE("run_compaction includes tool attachment text from parts and skips summary filler cut") {
+    std::vector<Message> hist;
+    hist.push_back(Message{"user", "[CONVERSATION SUMMARY]\nPrior facts\n[END SUMMARY]"});
+    hist.push_back(Message{"assistant", "Understood — continuing from the summary."});
+    hist.push_back(Message{"user", "inspect screenshot"});
+
+    Message a0;
+    a0.role = "assistant";
+    a0.tool_calls.push_back(ToolCall{"tc_0", "browse", "{}"});
+    hist.push_back(std::move(a0));
+
+    Message t0;
+    t0.role = "tool";
+    t0.tool_call_id = "tc_0";
+    t0.tool_name = "browse";
+    t0.content = "captured screenshot";
+    hist.push_back(std::move(t0));
+
+    // Tool attachment message with empty content and authoritative parts body.
+    Message att;
+    att.role = "user";
+    att.parts.push_back(ContentPart{ContentPart::TEXT, "Tool attachments:"});
+    att.parts.push_back(ContentPart{ContentPart::TEXT, "Screenshot caption: checkout error 502"});
+    ContentPart img;
+    img.kind = ContentPart::IMAGE;
+    img.image_data = "AAAA";
+    img.media_type = "image/png";
+    att.parts.push_back(std::move(img));
+    hist.push_back(std::move(att));
+
+    for (int i = 1; i <= 3; ++i) {
+        Message a;
+        a.role = "assistant";
+        a.tool_calls.push_back(ToolCall{"tc_" + std::to_string(i), "read_file", "{}"});
+        hist.push_back(std::move(a));
+
+        Message t;
+        t.role = "tool";
+        t.tool_call_id = "tc_" + std::to_string(i);
+        t.tool_name = "read_file";
+        t.content = "file " + std::to_string(i);
+        hist.push_back(std::move(t));
+    }
+
+    // Even with a large keep_messages that would otherwise reach index 1,
+    // compute_cut_index must never land on the synthetic assistant filler.
+    const size_t cut_near_front = compute_cut_index(
+        hist, /*keep_messages=*/hist.size() - 2, /*allow_mid_turn=*/true);
+    CHECK(cut_near_front != 1);
+
+    std::string observed_summarizer_prompt;
+    ApiClient client({});
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            if (!req.messages.empty()) {
+                observed_summarizer_prompt = req.messages.front().content;
+            }
+            ApiResponse r;
+            r.ok = true;
+            r.content = "Summary preserving checkout error 502.";
+            return r;
+        });
+
+    CompactionState st;
+    CompactionConfig cfg;
+    cfg.keep_messages = 4;
+    // First compaction cuts at the real user turn (index 2).
+    REQUIRE(run_compaction(client, "ollama/test", hist, st, cfg, "", /*allow_mid_turn=*/true));
+    CHECK(st.covered_until == 2);
+
+    // Second mid-turn compaction advances past the tool attachment message at index 5
+    // and must include its authoritative `parts` text and image marker in the prompt.
+    observed_summarizer_prompt.clear();
+    REQUIRE(run_compaction(client, "ollama/test", hist, st, cfg, "", /*allow_mid_turn=*/true));
+    CHECK(st.covered_until > 5);
+    CHECK(observed_summarizer_prompt.find("Screenshot caption: checkout error 502") != std::string::npos);
+    CHECK(observed_summarizer_prompt.find("[image attachment]") != std::string::npos);
+}
+
 TEST_CASE("context_window helpers match prior sidebar behavior") {
     // Bare hyphenated aliases share the OpenRouter dotted-slug window.
     CHECK(context_window_for_model("claude-sonnet-4-6") == 1'000'000);

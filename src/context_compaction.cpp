@@ -73,9 +73,14 @@ size_t compute_cut_index(const std::vector<Message>& history,
     // turn after `min_cut`.  When explicitly permitted, fall back to a safe
     // `assistant` step boundary strictly after `min_cut` so every kept `tool`
     // result stays paired with its preceding `assistant(tool_calls)` message.
+    // Never cut onto the synthetic summary acknowledgement filler.
     if (allow_mid_turn) {
         for (size_t i = cut; i > min_cut; --i) {
             if (i < history.size() && history[i].role == "assistant") {
+                if (history[i].tool_calls.empty() &&
+                    history[i].content == "Understood — continuing from the summary.") {
+                    continue;
+                }
                 return i;
             }
         }
@@ -351,10 +356,25 @@ std::string summarize_history_slice(
         } else {
             body << m.role << ": ";
         }
-        if (m.content.size() > kMaxMsgChars) {
-            body << m.content.substr(0, kMaxMsgChars) << "...[truncated]";
+        std::string msg_text;
+        if (!m.parts.empty()) {
+            for (const auto& p : m.parts) {
+                if (p.kind == ContentPart::TEXT && !p.text.empty()) {
+                    if (!msg_text.empty()) msg_text += "\n";
+                    msg_text += p.text;
+                } else if (p.kind == ContentPart::IMAGE) {
+                    if (!msg_text.empty()) msg_text += "\n";
+                    msg_text += "[image attachment]";
+                }
+            }
+        }
+        if (msg_text.empty()) {
+            msg_text = m.content;
+        }
+        if (msg_text.size() > kMaxMsgChars) {
+            body << msg_text.substr(0, kMaxMsgChars) << "...[truncated]";
         } else {
-            body << m.content;
+            body << msg_text;
         }
         if (!m.tool_calls.empty()) {
             for (const auto& tc : m.tool_calls) {

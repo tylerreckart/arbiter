@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <sstream>
@@ -392,6 +393,7 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
         ? std::string{}
         : ("Active user request:\n" + compaction_boundary_content(user_message));
     int last_prompt_tokens = 0;
+    size_t last_sent_chars = 0;
 
     for (int turn = 0; turn <= max_tool_turns; ++turn) {
         if (is_cancelled(opts, client_)) {
@@ -410,22 +412,36 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
             (comp_state && !comp_state->summary.empty())
                 ? build_model_messages(history, *comp_state)
                 : history;
+        size_t model_chars = model_view_char_count(model_view);
 
         if (turn > 0 && opts.compaction_config && opts.compaction_config->enabled && comp_state) {
             const size_t uncompacted_len =
                 history.size() > comp_state->covered_until
                     ? (history.size() - comp_state->covered_until)
                     : 0;
+            // Account for assistant + tool output appended since the previous
+            // request so large tool batches cannot slip past a known-window
+            // token check before the next API call is sent.
+            int estimated_prompt_tokens = last_prompt_tokens;
+            if (estimated_prompt_tokens > 0 && model_chars > last_sent_chars) {
+                const size_t added_chars = model_chars - last_sent_chars;
+                const size_t added_tokens = (added_chars + 3) / 4;
+                const size_t max_add = static_cast<size_t>(
+                    std::numeric_limits<int>::max() - estimated_prompt_tokens);
+                estimated_prompt_tokens +=
+                    static_cast<int>(std::min(added_tokens, max_add));
+            }
             if (should_auto_compact(*opts.compaction_config,
-                                    last_prompt_tokens,
+                                    estimated_prompt_tokens,
                                     out.model,
                                     uncompacted_len,
-                                    model_view_char_count(model_view))) {
+                                    model_chars)) {
                 const size_t prev_covered = comp_state->covered_until;
                 if (run_compaction(client_, comp_model, history, *comp_state,
                                    *opts.compaction_config, pinned_task,
                                    /*allow_mid_turn=*/true)) {
                     model_view = build_model_messages(history, *comp_state);
+                    model_chars = model_view_char_count(model_view);
                     last_prompt_tokens = 0;
                     out.compactions_performed++;
                     const size_t compacted = comp_state->covered_until > prev_covered
@@ -445,6 +461,8 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
                 }
             }
         }
+
+        last_sent_chars = model_chars;
 
         ApiRequest req;
         req.model = out.model;
@@ -893,6 +911,7 @@ ReconcileResult CoreRuntime::reconcile(const ReconcileSpec& spec,
             child_opts.workspace_root = workspace_root;
             child_opts.stream = false;
             child_opts.on_text_delta = nullptr;
+            child_opts.compaction_state = nullptr;
             if (cancel && cancel->load(std::memory_order_acquire)) {
                 turn.ok = false;
                 turn.note = "cancelled";

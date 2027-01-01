@@ -451,6 +451,7 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
 
     // Build model-facing history view and run automatic context compaction
     // when history approaches the model's context window.
+    sanitize_compaction_state(compaction, full_history.size());
     std::vector<Message> model_history =
         compaction.summary.empty()
             ? full_history
@@ -470,6 +471,13 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
         }
     }
     const size_t base_model_count = model_history.size();
+    const size_t prior_start =
+        compaction.summary.empty()
+            ? 0
+            : std::min(compaction.covered_until, full_history.size());
+    const size_t kept_from_full = full_history.size() - prior_start;
+    const size_t prefix_len =
+        base_model_count >= kept_from_full ? (base_model_count - kept_from_full) : 0;
     size_t synced_model_count = base_model_count;
 
     // Record tool traces + thinking emitted during this turn so transcript
@@ -512,6 +520,7 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
         }
     };
 
+    CompactionState mid_turn_compaction;
     TurnOptions topts;
     topts.workspace_root = opts.workspace_root;
     topts.stream = opts.stream;
@@ -520,6 +529,7 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
     topts.confirm = opts.confirm;
     topts.on_text_delta = opts.on_text_delta;
     topts.compaction_config = &ccfg;
+    topts.compaction_state = &mid_turn_compaction;
     topts.on_event = [&](const RuntimeEvent& ev) {
         if (ev.kind == RuntimeEvent::Kind::ThinkingDelta && !ev.text.empty()) {
             std::lock_guard<std::mutex> lk(trace_mu);
@@ -555,9 +565,33 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
     // Commit any remaining messages appended during this turn and attach
     // thinking/tool traces to the final assistant message for replay.
     sync_progress(/*final_pass=*/true);
+    bool compaction_updated = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto& ah = conversations_[conv_id][target_id];
+        if (mid_turn_compaction.generation > 0 &&
+            !mid_turn_compaction.summary.empty() &&
+            mid_turn_compaction.covered_until >= prefix_len) {
+            const size_t durable_covered =
+                prior_start + (mid_turn_compaction.covered_until - prefix_len);
+            if (durable_covered <= ah.messages.size()) {
+                ah.compaction.summary = mid_turn_compaction.summary;
+                ah.compaction.covered_until = durable_covered;
+                ah.compaction.generation =
+                    compaction.generation + mid_turn_compaction.generation;
+                if (durable_covered < ah.messages.size()) {
+                    ah.compaction.boundary_role = ah.messages[durable_covered].role;
+                    ah.compaction.boundary_content = compaction_boundary_content(
+                        strip_compaction_preambles(
+                            ah.messages[durable_covered].content));
+                } else {
+                    ah.compaction.boundary_role.clear();
+                    ah.compaction.boundary_content.clear();
+                }
+                ah.compaction.boundary_db_id = 0;
+                compaction_updated = true;
+            }
+        }
         const int effective_last_tokens =
             res.last_input_tokens > 0 ? res.last_input_tokens : res.input_tokens;
         if (effective_last_tokens > 0) {
@@ -577,6 +611,9 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
                 break;
             }
         }
+    }
+    if (compaction_updated && opts.on_checkpoint) {
+        try { opts.on_checkpoint(); } catch (...) {}
     }
 
     return res;
