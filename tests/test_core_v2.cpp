@@ -955,4 +955,194 @@ TEST_CASE("builtin browse tool composes Playwright MCP navigate+snapshot and enf
     CHECK(calls.size() == 1);
 }
 
+TEST_CASE("builtin grep linear regex resists catastrophic backtracking") {
+    TempWorkspace ws;
+    // 5000 'a's followed by '!' would hang a backtracking engine on `(a+)+$`.
+    {
+        std::ofstream out(ws.path / "adversarial.txt");
+        out << std::string(5000, 'a') << "!\n";
+        out << "word_boundary_test foo123 bar\n";
+    }
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+    ctx.workspace_root = ws.path.string();
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto redos = reg.invoke(
+        ToolCall{"1", "grep", R"({"pattern":"(a+)+$"})"}, {"*"}, ctx);
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(redos.ok);
+    CHECK(redos.output == "(no matches)");
+    CHECK(elapsed_ms < 1000);
+
+    // Anchors, word boundaries, alternation, and bounded repetition work cleanly.
+    auto wb = reg.invoke(
+        ToolCall{"2", "grep", R"({"pattern":"\\bfoo[0-9]{2,4}\\b"})"}, {"*"}, ctx);
+    REQUIRE(wb.ok);
+    CHECK(wb.output.find("adversarial.txt:2:") != std::string::npos);
+
+    // Backreferences and lookarounds are cleanly rejected.
+    auto backref = reg.invoke(
+        ToolCall{"3", "grep", R"({"pattern":"(a)\\1"})"}, {"*"}, ctx);
+    CHECK_FALSE(backref.ok);
+    CHECK(backref.output.find("ERR: invalid regex") != std::string::npos);
+}
+
+TEST_CASE("builtin edit_file caps expanded size and guards concurrent/post-confirm edits") {
+    TempWorkspace ws;
+    // 1) Expanded size check rejects replace_all blowup before allocating > 10 MiB.
+    {
+        std::ofstream out(ws.path / "expand.txt", std::ios::binary);
+        out << std::string(4096, 'a');
+    }
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+    ctx.workspace_root = ws.path.string();
+
+    // 4096 * 4096 = 16 MiB > 10 MiB write cap.
+    std::string big_new(4096, 'b');
+    auto blowup = reg.invoke(
+        ToolCall{"1", "edit_file",
+                 std::string(R"({"path":"expand.txt","old_string":"a","new_string":")") +
+                     big_new + R"(","replace_all":true})"},
+        {"*"}, ctx);
+    CHECK_FALSE(blowup.ok);
+    CHECK(blowup.output.find("10 MiB") != std::string::npos);
+
+    // 2) File modified on disk during confirmation is rejected instead of clobbered.
+    {
+        std::ofstream out(ws.path / "shared.txt", std::ios::binary);
+        out << "line1\nline2\n";
+    }
+    ToolContext confirm_ctx = ctx;
+    confirm_ctx.confirm = [&](const ConfirmRequest&) {
+        // Simulate external user edit while approval dialog is open.
+        std::ofstream out(ws.path / "shared.txt", std::ios::binary);
+        out << "line1\nuser_edit\n";
+        return true;
+    };
+    auto stale = reg.invoke(
+        ToolCall{"2", "edit_file",
+                 R"({"path":"shared.txt","old_string":"line1","new_string":"agent_edit"})"},
+        {"*"}, confirm_ctx);
+    CHECK_FALSE(stale.ok);
+    CHECK(stale.output.find("changed on disk") != std::string::npos);
+    {
+        std::ifstream in(ws.path / "shared.txt");
+        std::string content((std::istreambuf_iterator<char>(in)), {});
+        CHECK(content == "line1\nuser_edit\n");
+    }
+
+    // 3) Parallel edits to different lines of the same file serialize cleanly.
+    {
+        std::ofstream out(ws.path / "parallel.txt", std::ios::binary);
+        out << "alpha=1\nbeta=2\n";
+    }
+    ToolResult res_a, res_b;
+    std::thread ta([&]() {
+        res_a = reg.invoke(
+            ToolCall{"3a", "edit_file",
+                     R"({"path":"parallel.txt","old_string":"alpha=1","new_string":"alpha=10"})"},
+            {"*"}, ctx);
+    });
+    std::thread tb([&]() {
+        res_b = reg.invoke(
+            ToolCall{"3b", "edit_file",
+                     R"({"path":"parallel.txt","old_string":"beta=2","new_string":"beta=20"})"},
+            {"*"}, ctx);
+    });
+    ta.join();
+    tb.join();
+    REQUIRE(res_a.ok);
+    REQUIRE(res_b.ok);
+    {
+        std::ifstream in(ws.path / "parallel.txt");
+        std::string content((std::istreambuf_iterator<char>(in)), {});
+        CHECK(content == "alpha=10\nbeta=20\n");
+    }
+}
+
+TEST_CASE("builtin browse serializes navigate+snapshot and blocks SSRF redirects") {
+    std::mutex trace_mu;
+    std::vector<std::string> trace;
+    bool redirect_to_private = false;
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fs_read = false;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    cfg.mcp_invoker = [&](const std::string&, const std::string& args) {
+        if (args.find("browser_navigate") != std::string::npos) {
+            if (args.find("about:blank") != std::string::npos) {
+                std::lock_guard<std::mutex> lk(trace_mu);
+                trace.push_back("reset");
+                return std::string("Navigated to about:blank");
+            }
+            {
+                std::lock_guard<std::mutex> lk(trace_mu);
+                trace.push_back("nav:" + args);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (redirect_to_private) {
+                return std::string("### Page\n- Page URL: http://127.0.0.1:8080/internal\n");
+            }
+            return std::string("### Page\n- Page URL: https://93.184.216.34/ok\n");
+        }
+        if (args.find("browser_snapshot") != std::string::npos) {
+            std::lock_guard<std::mutex> lk(trace_mu);
+            trace.push_back("snap");
+            return std::string("- Page URL: https://93.184.216.34/ok\n- heading: OK\n");
+        }
+        return std::string("ERR: unexpected");
+    };
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+
+    // Parallel browse calls must keep each navigate immediately paired with its snapshot.
+    ToolResult r1, r2;
+    std::thread t1([&]() {
+        r1 = reg.invoke(
+            ToolCall{"1", "browse", R"({"url":"https://93.184.216.34/pageA"})"}, {"*"}, ctx);
+    });
+    std::thread t2([&]() {
+        r2 = reg.invoke(
+            ToolCall{"2", "browse", R"({"url":"https://93.184.216.34/pageB"})"}, {"*"}, ctx);
+    });
+    t1.join();
+    t2.join();
+    REQUIRE(r1.ok);
+    REQUIRE(r2.ok);
+    REQUIRE(trace.size() == 4);
+    CHECK(trace[0].rfind("nav:", 0) == 0);
+    CHECK(trace[1] == "snap");
+    CHECK(trace[2].rfind("nav:", 0) == 0);
+    CHECK(trace[3] == "snap");
+
+    // Redirect landing on a loopback/private URL is blocked and resets tab to about:blank.
+    trace.clear();
+    redirect_to_private = true;
+    auto redir = reg.invoke(
+        ToolCall{"3", "browse", R"({"url":"https://93.184.216.34/redir"})"}, {"*"}, ctx);
+    CHECK_FALSE(redir.ok);
+    CHECK(redir.output.find("SSRF") != std::string::npos);
+    REQUIRE(trace.size() == 2);
+    CHECK(trace[0].rfind("nav:", 0) == 0);
+    CHECK(trace[1] == "reset");
+}
+
 

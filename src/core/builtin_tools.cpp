@@ -5,13 +5,18 @@
 #include "workspace_root.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
-#include <regex>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace arbiter::core {
@@ -273,6 +278,738 @@ bool contains_case_insensitive(std::string_view haystack, std::string_view needl
     return it != haystack.end();
 }
 
+std::shared_ptr<std::mutex> edit_file_mutex_for(const std::string& canonical_path) {
+    static std::mutex table_mu;
+    static std::unordered_map<std::string, std::weak_ptr<std::mutex>> table;
+    std::lock_guard<std::mutex> lk(table_mu);
+    auto it = table.find(canonical_path);
+    if (it != table.end()) {
+        if (auto existing = it->second.lock()) return existing;
+    }
+    auto created = std::make_shared<std::mutex>();
+    table[canonical_path] = created;
+    if (table.size() > 256) {
+        for (auto pit = table.begin(); pit != table.end(); ) {
+            if (pit->second.expired()) pit = table.erase(pit);
+            else ++pit;
+        }
+    }
+    return created;
+}
+
+// Linear-time Thompson NFA regex engine (O(len * states), zero backtracking).
+// Immune to catastrophic backtracking (ReDoS) and checks cancellation mid-line.
+class LinearRegex {
+public:
+    static constexpr size_t kMaxPatternLen = 2048;
+    static constexpr int    kMaxAstDepth   = 64;
+    static constexpr int    kMaxRepeat     = 200;
+    static constexpr size_t kMaxStates     = 4096;
+
+    bool compile(std::string_view pattern, bool case_insensitive, std::string& err) {
+        states_.clear();
+        start_ = -1;
+        icase_ = case_insensitive;
+
+        if (pattern.size() > kMaxPatternLen) {
+            err = "pattern exceeds maximum length of 2048 characters";
+            return false;
+        }
+
+        Parser parser(pattern, case_insensitive);
+        Node root;
+        if (!parser.parse(root, err)) return false;
+
+        Frag frag;
+        if (!compile_node(root, frag, err)) return false;
+
+        int match_id = add_nfa_state(State{Kind::Match}, err);
+        if (match_id < 0) return false;
+        patch(frag.outs, match_id);
+        start_ = frag.start;
+
+        visited_.assign(states_.size(), 0);
+        gen_ = 0;
+        return true;
+    }
+
+    bool search(std::string_view line, const ToolContext& ctx, bool& cancelled) {
+        if (start_ < 0) return false;
+        curr_.clear();
+        next_.clear();
+        bool matched = false;
+
+        bump_gen();
+        add_state(curr_, start_, line, 0, matched);
+        if (matched) return true;
+
+        const size_t n = line.size();
+        for (size_t pos = 0; pos < n; ++pos) {
+            if ((pos & 4095) == 0 && is_cancelled(ctx)) {
+                cancelled = true;
+                return false;
+            }
+            bump_gen();
+            next_.clear();
+            const unsigned char ch = static_cast<unsigned char>(line[pos]);
+            for (int id : curr_) {
+                if (state_matches_byte(states_[id], ch)) {
+                    add_state(next_, states_[id].out, line, pos + 1, matched);
+                    if (matched) return true;
+                }
+            }
+            add_state(next_, start_, line, pos + 1, matched);
+            if (matched) return true;
+            curr_.swap(next_);
+        }
+        return false;
+    }
+
+private:
+    using CharBits = std::array<uint64_t, 4>;
+
+    static bool is_word_char(unsigned char c) {
+        return std::isalnum(c) != 0 || c == '_';
+    }
+    static void set_bit(CharBits& b, unsigned char c) {
+        b[c >> 6] |= (uint64_t{1} << (c & 63));
+    }
+    static bool test_bit(const CharBits& b, unsigned char c) {
+        return (b[c >> 6] & (uint64_t{1} << (c & 63))) != 0;
+    }
+    static void set_char(CharBits& b, unsigned char c, bool icase) {
+        set_bit(b, c);
+        if (icase) {
+            set_bit(b, static_cast<unsigned char>(std::tolower(c)));
+            set_bit(b, static_cast<unsigned char>(std::toupper(c)));
+        }
+    }
+    static void add_shorthand(CharBits& b, char esc) {
+        auto fill = [&](auto pred, bool invert) {
+            for (int i = 0; i < 256; ++i) {
+                const auto uc = static_cast<unsigned char>(i);
+                const bool ok = pred(uc);
+                if (invert ? !ok : ok) set_bit(b, uc);
+            }
+        };
+        switch (esc) {
+            case 'd': fill([](unsigned char c) { return std::isdigit(c) != 0; }, false); break;
+            case 'D': fill([](unsigned char c) { return std::isdigit(c) != 0; }, true);  break;
+            case 'w': fill([](unsigned char c) { return is_word_char(c); }, false);      break;
+            case 'W': fill([](unsigned char c) { return is_word_char(c); }, true);       break;
+            case 's': fill([](unsigned char c) { return std::isspace(c) != 0; }, false); break;
+            case 'S': fill([](unsigned char c) { return std::isspace(c) != 0; }, true);  break;
+            default: break;
+        }
+    }
+
+    enum class NodeKind {
+        Empty, Literal, Any, CharClass,
+        AnchorStart, AnchorEnd, WordBoundary, NonWordBoundary,
+        Concat, Alt, Repeat
+    };
+
+    struct Node {
+        NodeKind kind = NodeKind::Empty;
+        unsigned char ch = 0;
+        CharBits bits{};
+        std::vector<Node> children;
+        std::unique_ptr<Node> child;
+        int min_rep = 0;
+        int max_rep = 0;  // -1 = unbounded
+    };
+
+    class Parser {
+    public:
+        Parser(std::string_view pat, bool icase) : pat_(pat), icase_(icase) {}
+
+        bool parse(Node& out, std::string& err) {
+            if (!parse_expr(out, 0, err)) return false;
+            if (pos_ != pat_.size()) {
+                err = "unexpected ')'";
+                return false;
+            }
+            return true;
+        }
+
+    private:
+        std::string_view pat_;
+        size_t pos_ = 0;
+        bool icase_ = false;
+
+        bool parse_expr(Node& out, int depth, std::string& err) {
+            if (depth > kMaxAstDepth) {
+                err = "regex nesting depth exceeded";
+                return false;
+            }
+            std::vector<Node> branches;
+            Node first;
+            if (!parse_branch(first, depth, err)) return false;
+            branches.push_back(std::move(first));
+            while (pos_ < pat_.size() && pat_[pos_] == '|') {
+                ++pos_;
+                Node next;
+                if (!parse_branch(next, depth, err)) return false;
+                branches.push_back(std::move(next));
+            }
+            if (branches.size() == 1) {
+                out = std::move(branches[0]);
+            } else {
+                out.kind = NodeKind::Alt;
+                out.children = std::move(branches);
+            }
+            return true;
+        }
+
+        bool parse_branch(Node& out, int depth, std::string& err) {
+            std::vector<Node> pieces;
+            while (pos_ < pat_.size() && pat_[pos_] != '|' && pat_[pos_] != ')') {
+                Node piece;
+                if (!parse_piece(piece, depth, err)) return false;
+                pieces.push_back(std::move(piece));
+            }
+            if (pieces.empty()) {
+                out.kind = NodeKind::Empty;
+            } else if (pieces.size() == 1) {
+                out = std::move(pieces[0]);
+            } else {
+                out.kind = NodeKind::Concat;
+                out.children = std::move(pieces);
+            }
+            return true;
+        }
+
+        bool parse_piece(Node& out, int depth, std::string& err) {
+            Node atom;
+            if (!parse_atom(atom, depth, err)) return false;
+
+            if (pos_ < pat_.size()) {
+                int min_r = -1, max_r = -1;
+                bool has_quant = false;
+                const char c = pat_[pos_];
+                if (c == '*') {
+                    ++pos_;
+                    min_r = 0; max_r = -1; has_quant = true;
+                } else if (c == '+') {
+                    ++pos_;
+                    min_r = 1; max_r = -1; has_quant = true;
+                } else if (c == '?') {
+                    ++pos_;
+                    min_r = 0; max_r = 1; has_quant = true;
+                } else if (c == '{') {
+                    if (!try_parse_brace_quant(min_r, max_r, has_quant, err)) return false;
+                }
+                if (has_quant) {
+                    if (atom.kind == NodeKind::AnchorStart ||
+                        atom.kind == NodeKind::AnchorEnd ||
+                        atom.kind == NodeKind::WordBoundary ||
+                        atom.kind == NodeKind::NonWordBoundary) {
+                        err = "cannot quantify zero-width assertion";
+                        return false;
+                    }
+                    // Accept optional lazy '?' suffix (boolean match is unaffected).
+                    if (pos_ < pat_.size() && pat_[pos_] == '?') ++pos_;
+                    // Reject stacked quantifiers like a** or a++
+                    if (pos_ < pat_.size() &&
+                        (pat_[pos_] == '*' || pat_[pos_] == '+' || pat_[pos_] == '?')) {
+                        err = "nested quantifier without grouping";
+                        return false;
+                    }
+                    out.kind = NodeKind::Repeat;
+                    out.child = std::make_unique<Node>(std::move(atom));
+                    out.min_rep = min_r;
+                    out.max_rep = max_r;
+                    return true;
+                }
+            }
+            out = std::move(atom);
+            return true;
+        }
+
+        bool try_parse_brace_quant(int& min_r, int& max_r, bool& parsed, std::string& err) {
+            const size_t saved = pos_;
+            ++pos_;  // consume '{'
+            if (pos_ >= pat_.size() || !std::isdigit(static_cast<unsigned char>(pat_[pos_]))) {
+                pos_ = saved;
+                parsed = false;
+                return true;
+            }
+            int m = 0;
+            while (pos_ < pat_.size() && std::isdigit(static_cast<unsigned char>(pat_[pos_]))) {
+                m = m * 10 + (pat_[pos_] - '0');
+                if (m > kMaxRepeat) {
+                    err = "repetition count exceeds limit of 200";
+                    return false;
+                }
+                ++pos_;
+            }
+            if (pos_ < pat_.size() && pat_[pos_] == '}') {
+                ++pos_;
+                min_r = m; max_r = m; parsed = true;
+                return true;
+            }
+            if (pos_ < pat_.size() && pat_[pos_] == ',') {
+                ++pos_;
+                if (pos_ < pat_.size() && pat_[pos_] == '}') {
+                    ++pos_;
+                    min_r = m; max_r = -1; parsed = true;
+                    return true;
+                }
+                if (pos_ < pat_.size() && std::isdigit(static_cast<unsigned char>(pat_[pos_]))) {
+                    int n = 0;
+                    while (pos_ < pat_.size() && std::isdigit(static_cast<unsigned char>(pat_[pos_]))) {
+                        n = n * 10 + (pat_[pos_] - '0');
+                        if (n > kMaxRepeat) {
+                            err = "repetition count exceeds limit of 200";
+                            return false;
+                        }
+                        ++pos_;
+                    }
+                    if (pos_ < pat_.size() && pat_[pos_] == '}') {
+                        ++pos_;
+                        if (n < m) {
+                            err = "invalid repetition range {m,n} with n < m";
+                            return false;
+                        }
+                        min_r = m; max_r = n; parsed = true;
+                        return true;
+                    }
+                }
+            }
+            pos_ = saved;
+            parsed = false;
+            return true;
+        }
+
+        bool parse_atom(Node& out, int depth, std::string& err) {
+            const char c = pat_[pos_];
+            if (c == '*' || c == '+' || c == '?') {
+                err = std::string("nothing to repeat before '") + c + "'";
+                return false;
+            }
+            if (c == '(') {
+                ++pos_;
+                if (pos_ < pat_.size() && pat_[pos_] == '?') {
+                    if (pos_ + 1 < pat_.size() && pat_[pos_ + 1] == ':') {
+                        pos_ += 2;
+                    } else {
+                        err = "lookaround and inline flag groups '(?...)' are not supported";
+                        return false;
+                    }
+                }
+                if (!parse_expr(out, depth + 1, err)) return false;
+                if (pos_ >= pat_.size() || pat_[pos_] != ')') {
+                    err = "unclosed '('";
+                    return false;
+                }
+                ++pos_;
+                return true;
+            }
+            if (c == '[') {
+                return parse_char_class(out, err);
+            }
+            if (c == '^') {
+                ++pos_;
+                out.kind = NodeKind::AnchorStart;
+                return true;
+            }
+            if (c == '$') {
+                ++pos_;
+                out.kind = NodeKind::AnchorEnd;
+                return true;
+            }
+            if (c == '.') {
+                ++pos_;
+                out.kind = NodeKind::Any;
+                return true;
+            }
+            if (c == '\\') {
+                return parse_escape(out, err);
+            }
+            ++pos_;
+            out.kind = NodeKind::Literal;
+            out.ch = static_cast<unsigned char>(c);
+            return true;
+        }
+
+        bool parse_escape(Node& out, std::string& err) {
+            ++pos_;  // consume '\'
+            if (pos_ >= pat_.size()) {
+                err = "trailing backslash";
+                return false;
+            }
+            const char e = pat_[pos_++];
+            if (e >= '1' && e <= '9') {
+                err = "backreferences are not supported";
+                return false;
+            }
+            switch (e) {
+                case 'd': case 'D': case 'w': case 'W': case 's': case 'S':
+                    out.kind = NodeKind::CharClass;
+                    out.bits = {};
+                    add_shorthand(out.bits, e);
+                    return true;
+                case 'b':
+                    out.kind = NodeKind::WordBoundary;
+                    return true;
+                case 'B':
+                    out.kind = NodeKind::NonWordBoundary;
+                    return true;
+                case 'n': out.kind = NodeKind::Literal; out.ch = '\n'; return true;
+                case 'r': out.kind = NodeKind::Literal; out.ch = '\r'; return true;
+                case 't': out.kind = NodeKind::Literal; out.ch = '\t'; return true;
+                default:
+                    out.kind = NodeKind::Literal;
+                    out.ch = static_cast<unsigned char>(e);
+                    return true;
+            }
+        }
+
+        bool parse_class_atom(unsigned char& ch, bool& is_shorthand, char& shorthand, std::string& err) {
+            is_shorthand = false;
+            if (pat_[pos_] == '\\') {
+                ++pos_;
+                if (pos_ >= pat_.size()) {
+                    err = "unclosed '['";
+                    return false;
+                }
+                const char e = pat_[pos_++];
+                switch (e) {
+                    case 'd': case 'D': case 'w': case 'W': case 's': case 'S':
+                        is_shorthand = true;
+                        shorthand = e;
+                        return true;
+                    case 'n': ch = '\n'; return true;
+                    case 'r': ch = '\r'; return true;
+                    case 't': ch = '\t'; return true;
+                    default:  ch = static_cast<unsigned char>(e); return true;
+                }
+            }
+            ch = static_cast<unsigned char>(pat_[pos_++]);
+            return true;
+        }
+
+        bool parse_char_class(Node& out, std::string& err) {
+            ++pos_;  // consume '['
+            bool negate = false;
+            if (pos_ < pat_.size() && pat_[pos_] == '^') {
+                negate = true;
+                ++pos_;
+            }
+            CharBits bits{};
+            bool any_item = false;
+            while (pos_ < pat_.size() && (pat_[pos_] != ']' || !any_item)) {
+                if (pat_[pos_] == ']' && !any_item) {
+                    err = "empty character class '[]'";
+                    return false;
+                }
+                unsigned char ch1 = 0;
+                bool is_sh1 = false;
+                char sh1 = 0;
+                if (!parse_class_atom(ch1, is_sh1, sh1, err)) return false;
+                any_item = true;
+
+                if (is_sh1) {
+                    add_shorthand(bits, sh1);
+                    continue;
+                }
+                if (pos_ + 1 < pat_.size() && pat_[pos_] == '-' && pat_[pos_ + 1] != ']') {
+                    ++pos_;  // consume '-'
+                    unsigned char ch2 = 0;
+                    bool is_sh2 = false;
+                    char sh2 = 0;
+                    if (!parse_class_atom(ch2, is_sh2, sh2, err)) return false;
+                    if (is_sh2) {
+                        err = "invalid range in character class";
+                        return false;
+                    }
+                    if (ch2 < ch1) {
+                        err = "out-of-order character range in '[...]'";
+                        return false;
+                    }
+                    for (int c = ch1; c <= ch2; ++c) {
+                        set_char(bits, static_cast<unsigned char>(c), icase_);
+                    }
+                } else {
+                    set_char(bits, ch1, icase_);
+                }
+            }
+            if (pos_ >= pat_.size() || pat_[pos_] != ']') {
+                err = "unclosed '['";
+                return false;
+            }
+            ++pos_;  // consume ']'
+            if (negate) {
+                for (auto& w : bits) w = ~w;
+            }
+            out.kind = NodeKind::CharClass;
+            out.bits = bits;
+            return true;
+        }
+    };
+
+    enum class Kind {
+        Match, Epsilon, Split,
+        Literal, Any, CharClass,
+        AnchorStart, AnchorEnd, WordBoundary, NonWordBoundary
+    };
+
+    struct State {
+        Kind kind = Kind::Epsilon;
+        unsigned char ch = 0;
+        CharBits bits{};
+        int out = -1;
+        int out2 = -1;
+    };
+
+    struct Patch {
+        int state = -1;
+        bool second = false;
+    };
+
+    struct Frag {
+        int start = -1;
+        std::vector<Patch> outs;
+    };
+
+    int add_nfa_state(State st, std::string& err) {
+        if (states_.size() >= kMaxStates) {
+            err = "regex exceeds maximum NFA state limit";
+            return -1;
+        }
+        const int id = static_cast<int>(states_.size());
+        states_.push_back(st);
+        return id;
+    }
+
+    void patch(const std::vector<Patch>& outs, int target) {
+        for (const auto& p : outs) {
+            if (p.second) states_[p.state].out2 = target;
+            else          states_[p.state].out  = target;
+        }
+    }
+
+    bool compile_node(const Node& node, Frag& out, std::string& err) {
+        switch (node.kind) {
+            case NodeKind::Empty: {
+                int s = add_nfa_state(State{Kind::Epsilon}, err);
+                if (s < 0) return false;
+                out = {s, {{s, false}}};
+                return true;
+            }
+            case NodeKind::Literal: {
+                State st{Kind::Literal};
+                st.ch = icase_ ? static_cast<unsigned char>(std::tolower(node.ch)) : node.ch;
+                int s = add_nfa_state(st, err);
+                if (s < 0) return false;
+                out = {s, {{s, false}}};
+                return true;
+            }
+            case NodeKind::Any: {
+                int s = add_nfa_state(State{Kind::Any}, err);
+                if (s < 0) return false;
+                out = {s, {{s, false}}};
+                return true;
+            }
+            case NodeKind::CharClass: {
+                State st{Kind::CharClass};
+                st.bits = node.bits;
+                int s = add_nfa_state(st, err);
+                if (s < 0) return false;
+                out = {s, {{s, false}}};
+                return true;
+            }
+            case NodeKind::AnchorStart: {
+                int s = add_nfa_state(State{Kind::AnchorStart}, err);
+                if (s < 0) return false;
+                out = {s, {{s, false}}};
+                return true;
+            }
+            case NodeKind::AnchorEnd: {
+                int s = add_nfa_state(State{Kind::AnchorEnd}, err);
+                if (s < 0) return false;
+                out = {s, {{s, false}}};
+                return true;
+            }
+            case NodeKind::WordBoundary: {
+                int s = add_nfa_state(State{Kind::WordBoundary}, err);
+                if (s < 0) return false;
+                out = {s, {{s, false}}};
+                return true;
+            }
+            case NodeKind::NonWordBoundary: {
+                int s = add_nfa_state(State{Kind::NonWordBoundary}, err);
+                if (s < 0) return false;
+                out = {s, {{s, false}}};
+                return true;
+            }
+            case NodeKind::Concat: {
+                if (node.children.empty()) {
+                    Node empty;
+                    return compile_node(empty, out, err);
+                }
+                if (!compile_node(node.children[0], out, err)) return false;
+                for (size_t i = 1; i < node.children.size(); ++i) {
+                    Frag rhs;
+                    if (!compile_node(node.children[i], rhs, err)) return false;
+                    patch(out.outs, rhs.start);
+                    out.outs = std::move(rhs.outs);
+                }
+                return true;
+            }
+            case NodeKind::Alt: {
+                if (!compile_node(node.children[0], out, err)) return false;
+                for (size_t i = 1; i < node.children.size(); ++i) {
+                    Frag rhs;
+                    if (!compile_node(node.children[i], rhs, err)) return false;
+                    State sp{Kind::Split};
+                    sp.out  = out.start;
+                    sp.out2 = rhs.start;
+                    int sid = add_nfa_state(sp, err);
+                    if (sid < 0) return false;
+                    out.outs.insert(out.outs.end(), rhs.outs.begin(), rhs.outs.end());
+                    out.start = sid;
+                }
+                return true;
+            }
+            case NodeKind::Repeat: {
+                if (node.min_rep == 1 && node.max_rep == -1) {
+                    // Compact '+' compilation (1 copy of child).
+                    Frag f;
+                    if (!compile_node(*node.child, f, err)) return false;
+                    State sp{Kind::Split};
+                    sp.out = f.start;
+                    int sid = add_nfa_state(sp, err);
+                    if (sid < 0) return false;
+                    patch(f.outs, sid);
+                    out = {f.start, {{sid, true}}};
+                    return true;
+                }
+                std::vector<Frag> seq;
+                for (int i = 0; i < node.min_rep; ++i) {
+                    Frag f;
+                    if (!compile_node(*node.child, f, err)) return false;
+                    seq.push_back(std::move(f));
+                }
+                if (node.max_rep == -1) {
+                    Frag f;
+                    if (!compile_node(*node.child, f, err)) return false;
+                    State sp{Kind::Split};
+                    sp.out = f.start;
+                    int sid = add_nfa_state(sp, err);
+                    if (sid < 0) return false;
+                    patch(f.outs, sid);
+                    seq.push_back(Frag{sid, {{sid, true}}});
+                } else {
+                    for (int i = node.min_rep; i < node.max_rep; ++i) {
+                        Frag f;
+                        if (!compile_node(*node.child, f, err)) return false;
+                        State sp{Kind::Split};
+                        sp.out = f.start;
+                        int sid = add_nfa_state(sp, err);
+                        if (sid < 0) return false;
+                        f.outs.push_back({sid, true});
+                        seq.push_back(Frag{sid, std::move(f.outs)});
+                    }
+                }
+                if (seq.empty()) {
+                    Node empty;
+                    return compile_node(empty, out, err);
+                }
+                out = std::move(seq[0]);
+                for (size_t i = 1; i < seq.size(); ++i) {
+                    patch(out.outs, seq[i].start);
+                    out.outs = std::move(seq[i].outs);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void bump_gen() {
+        if (gen_ == std::numeric_limits<int>::max()) {
+            std::fill(visited_.begin(), visited_.end(), 0);
+            gen_ = 1;
+        } else {
+            ++gen_;
+        }
+    }
+
+    bool state_matches_byte(const State& st, unsigned char ch) const {
+        switch (st.kind) {
+            case Kind::Literal:
+                return icase_
+                    ? (static_cast<unsigned char>(std::tolower(ch)) == st.ch)
+                    : (ch == st.ch);
+            case Kind::Any:
+                return ch != '\n';
+            case Kind::CharClass:
+                return test_bit(st.bits, ch);
+            default:
+                return false;
+        }
+    }
+
+    void add_state(std::vector<int>& list,
+                   int start_id,
+                   std::string_view line,
+                   size_t pos,
+                   bool& matched) {
+        stack_.clear();
+        stack_.push_back(start_id);
+        while (!stack_.empty()) {
+            const int id = stack_.back();
+            stack_.pop_back();
+            if (id < 0 || visited_[id] == gen_) continue;
+            visited_[id] = gen_;
+            const State& st = states_[id];
+            switch (st.kind) {
+                case Kind::Match:
+                    matched = true;
+                    return;
+                case Kind::Epsilon:
+                    stack_.push_back(st.out);
+                    break;
+                case Kind::Split:
+                    stack_.push_back(st.out2);
+                    stack_.push_back(st.out);
+                    break;
+                case Kind::AnchorStart:
+                    if (pos == 0) stack_.push_back(st.out);
+                    break;
+                case Kind::AnchorEnd:
+                    if (pos == line.size()) stack_.push_back(st.out);
+                    break;
+                case Kind::WordBoundary:
+                case Kind::NonWordBoundary: {
+                    const bool left  = (pos > 0) && is_word_char(static_cast<unsigned char>(line[pos - 1]));
+                    const bool right = (pos < line.size()) && is_word_char(static_cast<unsigned char>(line[pos]));
+                    const bool is_b  = (left != right);
+                    if ((st.kind == Kind::WordBoundary) ? is_b : !is_b) {
+                        stack_.push_back(st.out);
+                    }
+                    break;
+                }
+                case Kind::Literal:
+                case Kind::Any:
+                case Kind::CharClass:
+                    list.push_back(id);
+                    break;
+            }
+        }
+    }
+
+    std::vector<State> states_;
+    int start_ = -1;
+    bool icase_ = false;
+    std::vector<int> curr_;
+    std::vector<int> next_;
+    std::vector<int> stack_;
+    std::vector<int> visited_;
+    int gen_ = 0;
+};
+
 ToolResult handle_read_file(const JsonValue& args,
                             const ToolContext& ctx,
                             std::size_t max_read_bytes) {
@@ -379,32 +1116,65 @@ ToolResult handle_edit_file(const JsonValue& args,
         return {false, "ERR: edit_file " + err, {}};
     }
 
-    std::error_code ec;
-    const auto sym_st = fs::symlink_status(candidate, ec);
-    if (ec || sym_st.type() == fs::file_type::not_found) {
-        return {false, "ERR: file not found: " + rel, {}};
-    }
-    if (sym_st.type() == fs::file_type::symlink) {
-        return {false, "ERR: refusing to edit through symlink: " + rel, {}};
-    }
-    if (sym_st.type() != fs::file_type::regular) {
-        return {false, "ERR: edit target is not a regular file: " + rel, {}};
-    }
+    auto read_checked = [&](std::string& out_content, std::string& out_err) -> bool {
+        if (path_has_symlink_component(fs::path(root), rel_path)) {
+            out_err = "ERR: refusing to edit through symlink: " + rel;
+            return false;
+        }
+        std::error_code ec;
+        const auto sym_st = fs::symlink_status(candidate, ec);
+        if (ec || sym_st.type() == fs::file_type::not_found) {
+            out_err = "ERR: file not found: " + rel;
+            return false;
+        }
+        if (sym_st.type() == fs::file_type::symlink) {
+            out_err = "ERR: refusing to edit through symlink: " + rel;
+            return false;
+        }
+        if (sym_st.type() != fs::file_type::regular) {
+            out_err = "ERR: edit target is not a regular file: " + rel;
+            return false;
+        }
+        const auto file_size = fs::file_size(candidate, ec);
+        if (ec) {
+            out_err = "ERR: cannot stat file: " + rel;
+            return false;
+        }
+        if (file_size > kMaxWriteBytes) {
+            out_err = "ERR: file exceeds 10 MiB edit cap: " + rel;
+            return false;
+        }
+        std::ifstream in(candidate, std::ios::binary);
+        if (!in) {
+            out_err = "ERR: cannot open file: " + rel;
+            return false;
+        }
+        out_content.assign(static_cast<size_t>(file_size), '\0');
+        if (file_size > 0) {
+            in.read(out_content.data(), static_cast<std::streamsize>(file_size));
+            out_content.resize(static_cast<size_t>(in.gcount()));
+        }
+        // Check for trailing bytes if the file grew concurrently during read.
+        if (in.peek() != std::ifstream::traits_type::eof()) {
+            std::string tail((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+            if (tail.size() > kMaxWriteBytes - out_content.size()) {
+                out_err = "ERR: file exceeds 10 MiB edit cap: " + rel;
+                return false;
+            }
+            out_content.append(tail);
+        }
+        return true;
+    };
 
-    const auto file_size = fs::file_size(candidate, ec);
-    if (ec) return {false, "ERR: cannot stat file: " + rel, {}};
-    if (file_size > kMaxWriteBytes) {
-        return {false, "ERR: file exceeds 10 MiB edit cap: " + rel, {}};
-    }
+    auto file_mu = edit_file_mutex_for(candidate.string());
+    std::unique_lock<std::mutex> file_lock(*file_mu);
 
-    std::ifstream in(candidate, std::ios::binary);
-    if (!in) return {false, "ERR: cannot open file: " + rel, {}};
-    std::string content(static_cast<size_t>(file_size), '\0');
-    if (file_size > 0) {
-        in.read(content.data(), static_cast<std::streamsize>(file_size));
-        content.resize(static_cast<size_t>(in.gcount()));
+    std::string content;
+    std::string read_err;
+    if (!read_checked(content, read_err)) {
+        return {false, read_err, {}};
     }
-    in.close();
 
     // Count non-overlapping occurrences.
     size_t count = 0;
@@ -424,11 +1194,23 @@ ToolResult handle_edit_file(const JsonValue& args,
                 {}};
     }
 
+    // Check expanded output size with overflow-safe arithmetic before allocating.
+    size_t expanded_size = content.size();
+    if (new_str.size() > old_str.size()) {
+        const size_t delta = new_str.size() - old_str.size();
+        const size_t headroom = kMaxWriteBytes - content.size();
+        if (count > headroom / delta) {
+            return {false,
+                    "ERR: edit_file result exceeds 10 MiB write cap: " + rel,
+                    {}};
+        }
+        expanded_size = content.size() + count * delta;
+    } else {
+        expanded_size = content.size() - count * (old_str.size() - new_str.size());
+    }
+
     std::string updated;
-    updated.reserve(content.size() +
-                    (new_str.size() > old_str.size()
-                         ? count * (new_str.size() - old_str.size())
-                         : 0));
+    updated.reserve(expanded_size);
     size_t cursor = 0;
     size_t replaced = 0;
     while (true) {
@@ -455,8 +1237,22 @@ ToolResult handle_edit_file(const JsonValue& args,
                       (replaced == 1 ? " occurrence" : " occurrences") +
                       " (" + std::to_string(updated.size()) + " bytes)";
         req.preview_lines = preview_lines_of(new_str);
-        if (!confirm(req)) {
+        // Never hold the per-file lock across blocking user confirmation UI.
+        file_lock.unlock();
+        const bool approved = confirm(req);
+        if (!approved) {
             return {false, "ERR: user declined edit to " + rel, {}};
+        }
+        file_lock.lock();
+        std::string current_content;
+        std::string reread_err;
+        if (!read_checked(current_content, reread_err)) {
+            return {false, reread_err, {}};
+        }
+        if (current_content != content) {
+            return {false,
+                    "ERR: file changed on disk during edit_file; re-read and retry: " + rel,
+                    {}};
         }
     }
 
@@ -545,14 +1341,11 @@ ToolResult handle_grep(const JsonValue& args, const ToolContext& ctx) {
     const bool fixed_strings = args.get_bool("fixed_strings", false);
     const int max_results = std::clamp(args.get_int("max_results", 100), 1, 500);
 
-    std::regex re;
+    LinearRegex re;
     if (!fixed_strings) {
-        try {
-            auto flags = std::regex::ECMAScript;
-            if (case_insensitive) flags |= std::regex::icase;
-            re = std::regex(pattern, flags);
-        } catch (const std::regex_error& e) {
-            return {false, std::string("ERR: invalid regex: ") + e.what(), {}};
+        std::string re_err;
+        if (!re.compile(pattern, case_insensitive, re_err)) {
+            return {false, "ERR: invalid regex: " + re_err, {}};
         }
     }
 
@@ -584,7 +1377,7 @@ ToolResult handle_grep(const JsonValue& args, const ToolContext& ctx) {
                 ? contains_case_insensitive(line, pattern)
                 : (line.find(pattern) != std::string::npos);
         }
-        return std::regex_search(line, re);
+        return re.search(line, ctx, cancelled);
     };
 
     auto search_file = [&](const fs::path& file_path) -> bool {
@@ -620,9 +1413,15 @@ ToolResult handle_grep(const JsonValue& args, const ToolContext& ctx) {
         std::string line;
         int line_no = 0;
         while (std::getline(in, line)) {
+            if (is_cancelled(ctx)) {
+                cancelled = true;
+                return false;
+            }
             ++line_no;
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line_matches(line)) {
+            const bool matched = line_matches(line);
+            if (cancelled) return false;
+            if (matched) {
                 if (match_count >= max_results) {
                     truncated = true;
                     return false;
@@ -656,7 +1455,47 @@ ToolResult handle_grep(const JsonValue& args, const ToolContext& ctx) {
     return {true, out.str(), {}};
 }
 
-ToolResult handle_browse(const JsonValue& args, const MCPInvoker& mcp) {
+std::string extract_playwright_page_url(const std::string& output) {
+    std::istringstream ss(output);
+    std::string line;
+    while (std::getline(ss, line)) {
+        size_t pos = 0;
+        while (pos < line.size() &&
+               (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '-' || line[pos] == '*')) {
+            ++pos;
+        }
+        static constexpr std::string_view kPrefix = "Page URL:";
+        if (line.size() - pos >= kPrefix.size() &&
+            std::equal(kPrefix.begin(), kPrefix.end(), line.begin() + static_cast<std::ptrdiff_t>(pos),
+                       [](char a, char b) {
+                           return std::tolower(static_cast<unsigned char>(a)) ==
+                                  std::tolower(static_cast<unsigned char>(b));
+                       })) {
+            std::string val = line.substr(pos + kPrefix.size());
+            while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.erase(0, 1);
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\t' || val.back() == '\r')) {
+                val.pop_back();
+            }
+            return val;
+        }
+    }
+    return {};
+}
+
+bool verify_navigated_url_ssrf(const std::string& mcp_output, std::string& blocked_err) {
+    const std::string page_url = extract_playwright_page_url(mcp_output);
+    if (page_url.empty() || page_url == "about:blank") return true;
+    if (auto reject = ssrf_preflight_url(page_url); !reject.empty()) {
+        blocked_err = "ERR: refused — navigated page URL '" + page_url +
+                      "' blocked: " + reject + " (SSRF guard)";
+        return false;
+    }
+    return true;
+}
+
+ToolResult handle_browse(const JsonValue& args,
+                         const ToolContext& ctx,
+                         const MCPInvoker& mcp) {
     const std::string url = args.get_string("url");
     if (url.empty()) return {false, "ERR: browse requires 'url'", {}};
 
@@ -670,6 +1509,15 @@ ToolResult handle_browse(const JsonValue& args, const MCPInvoker& mcp) {
         return {false, "ERR: refused — " + reject + " (SSRF guard)", {}};
     }
 
+    if (is_cancelled(ctx)) return {false, "ERR: request cancelled", {}};
+
+    // Serialize navigate + snapshot so concurrent browse calls cannot interleave
+    // on the shared Playwright MCP page.
+    static std::mutex browse_mu;
+    std::lock_guard<std::mutex> lk(browse_mu);
+
+    if (is_cancelled(ctx)) return {false, "ERR: request cancelled", {}};
+
     JsonValue nav_obj(JsonValue::Value{JsonObject{{"url", jstr(url)}}});
     const std::string nav_res =
         mcp("call", "playwright browser_navigate " + json_serialize(nav_obj));
@@ -677,8 +1525,21 @@ ToolResult handle_browse(const JsonValue& args, const MCPInvoker& mcp) {
         return {false, nav_res, {}};
     }
 
+    std::string blocked_err;
+    if (!verify_navigated_url_ssrf(nav_res, blocked_err)) {
+        mcp("call", R"json(playwright browser_navigate {"url":"about:blank"})json");
+        return {false, blocked_err, {}};
+    }
+
     const std::string snap = mcp("call", "playwright browser_snapshot");
-    return {!result_is_error(snap), snap, {}};
+    if (result_is_error(snap)) {
+        return {false, snap, {}};
+    }
+    if (!verify_navigated_url_ssrf(snap, blocked_err)) {
+        mcp("call", R"json(playwright browser_navigate {"url":"about:blank"})json");
+        return {false, blocked_err, {}};
+    }
+    return {true, snap, {}};
 }
 
 } // namespace
@@ -883,8 +1744,8 @@ void register_builtin_tools(ToolRegistry& registry,
                 "Render a JS-heavy HTTP(S) page via the configured Playwright MCP server and return its accessibility snapshot (SSRF-guarded).",
                 R"json({"type":"object","properties":{"url":{"type":"string","description":"HTTP or HTTPS URL to browse"}},"required":["url"]})json",
             },
-            [mcp = cfg.mcp_invoker](const JsonValue& args, const ToolContext&) -> ToolResult {
-                return handle_browse(args, mcp);
+            [mcp = cfg.mcp_invoker](const JsonValue& args, const ToolContext& ctx) -> ToolResult {
+                return handle_browse(args, ctx, mcp);
             });
     }
 }
