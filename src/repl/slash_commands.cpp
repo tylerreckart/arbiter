@@ -3,10 +3,9 @@
 #include "cli.h"
 #include "cli_helpers.h"
 #include "logger.h"
-#include "orchestrator.h"
-#include "agent_conversation.h"
+#include "core/cli_runner.h"
+#include "core/session_runtime.h"
 #include "commands.h"
-#include "constitution.h"
 #include "markdown.h"
 #include "model_catalog.h"
 #include "model_context.h"
@@ -82,22 +81,32 @@ namespace arbiter {
 
 namespace {
 
-// Flush + reset parser state between send_streaming iterations (mirrors
-// send_internal's fresh StreamFilter per turn).  Markdown sinks stay
-// wired — reset() must not drop TUI code-panel callbacks.
-struct StreamIterationGuard {
-    Orchestrator&     orch;
-    StreamRenderer&   renderer;
-    StreamIterationGuard(Orchestrator& o, StreamRenderer& r) : orch(o), renderer(r) {
-        orch.set_stream_iteration_boundary_callback([this]() {
-            renderer.flush();
-            renderer.reset();
-        });
+std::vector<ContentPart> build_user_parts(
+    const std::string& text,
+    std::vector<PromptAttachment> attachments) {
+    std::vector<ContentPart> parts;
+    if (attachments.empty()) return parts;
+    if (!text.empty()) {
+        ContentPart tp;
+        tp.kind = ContentPart::TEXT;
+        tp.text = text;
+        parts.push_back(std::move(tp));
     }
-    ~StreamIterationGuard() {
-        orch.set_stream_iteration_boundary_callback({});
+    for (auto& att : attachments) {
+        ContentPart img;
+        img.kind = ContentPart::IMAGE;
+        img.media_type = att.media_type;
+        img.image_data = std::move(att.image_data);
+        parts.push_back(std::move(img));
     }
-};
+    if (parts.empty()) {
+        ContentPart tp;
+        tp.kind = ContentPart::TEXT;
+        tp.text = "(image input)";
+        parts.push_back(std::move(tp));
+    }
+    return parts;
+}
 
 } // namespace
 
@@ -340,49 +349,16 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                         }
                     } else {
                         arbiter::StreamRenderer renderer(master_stream_policy(cfg), output_queue);
-                        StreamIterationGuard stream_guard(orch, renderer);
-                        ApiResponse resp;
-                        if (attachments.empty()) {
-                            resp = orch.send_streaming(id, msg, [&](const std::string& chunk) {
-                                renderer.feed(chunk);
-                            });
-                        } else {
-                            std::vector<ContentPart> parts;
-                            if (!msg.empty()) {
-                                ContentPart text;
-                                text.kind = ContentPart::TEXT;
-                                text.text = msg;
-                                parts.push_back(std::move(text));
-                            }
-                            for (auto& att : attachments) {
-                                ContentPart img;
-                                img.kind = ContentPart::IMAGE;
-                                img.media_type = att.media_type;
-                                img.image_data = std::move(att.image_data);
-                                parts.push_back(std::move(img));
-                            }
-                            if (parts.empty()) {
-                                ContentPart text;
-                                text.kind = ContentPart::TEXT;
-                                text.text = "(image input)";
-                                parts.push_back(std::move(text));
-                            }
-                            resp = orch.send_streaming(id, std::move(parts),
-                                [&](const std::string& chunk) {
-                                    renderer.feed(chunk);
-                                });
-                        }
+                        auto parts = build_user_parts(msg, std::move(attachments));
+                        auto topts = build_pane_turn_options(pane, &renderer, std::move(parts));
+                        auto res = orch.run_turn(pane.conversation_id, id, msg, topts);
                         renderer.flush();
-                        // Per-tool rows already landed via ToolActivityEvent; just
-                        // clear the mid-separator spinner.
                         tool_indicator.finalize();
-                        // Separator: md.flush() guarantees the stream ends with
-                        // a `\n`, so one more gives exactly one blank line before
-                        // the next message.
                         output_queue.end_message();
-                        if (!resp.ok) {
-                            output_queue.push_prose_msg("ERR: " + resp.error, StyleId::Error);
+                        if (!res.ok) {
+                            output_queue.push_prose_msg("ERR: " + res.error, StyleId::Error);
                         }
+                        conversation_store.save_async(pane.conversation_id, orch);
                     }
                 } catch (const std::exception& e) {
                     output_queue.push_prose_msg("ERR: " + std::string(e.what()), StyleId::Error);
@@ -428,45 +404,16 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                         }
                     } else {
                         arbiter::StreamRenderer renderer(master_stream_policy(cfg), output_queue);
-                        StreamIterationGuard stream_guard(orch, renderer);
-                        ApiResponse resp;
-                        if (attachments.empty()) {
-                            resp = orch.send_streaming("index", query,
-                                [&](const std::string& chunk) {
-                                    renderer.feed(chunk);
-                                });
-                        } else {
-                            std::vector<ContentPart> parts;
-                            if (!query.empty()) {
-                                ContentPart text;
-                                text.kind = ContentPart::TEXT;
-                                text.text = query;
-                                parts.push_back(std::move(text));
-                            }
-                            for (auto& att : attachments) {
-                                ContentPart img;
-                                img.kind = ContentPart::IMAGE;
-                                img.media_type = att.media_type;
-                                img.image_data = std::move(att.image_data);
-                                parts.push_back(std::move(img));
-                            }
-                            if (parts.empty()) {
-                                ContentPart text;
-                                text.kind = ContentPart::TEXT;
-                                text.text = "(image input)";
-                                parts.push_back(std::move(text));
-                            }
-                            resp = orch.send_streaming("index", std::move(parts),
-                                [&](const std::string& chunk) {
-                                    renderer.feed(chunk);
-                                });
-                        }
+                        auto parts = build_user_parts(query, std::move(attachments));
+                        auto topts = build_pane_turn_options(pane, &renderer, std::move(parts));
+                        auto res = orch.run_turn(pane.conversation_id, "index", query, topts);
                         renderer.flush();
                         tool_indicator.finalize();
                         output_queue.end_message();
-                        if (!resp.ok) {
-                            output_queue.push_prose_msg("ERR: " + resp.error, StyleId::Error);
+                        if (!res.ok) {
+                            output_queue.push_prose_msg("ERR: " + res.error, StyleId::Error);
                         }
+                        conversation_store.save_async(pane.conversation_id, orch);
                     }
                 } catch (const std::exception& e) {
                     output_queue.push_prose_msg("ERR: " + std::string(e.what()), StyleId::Error);
@@ -478,10 +425,13 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                 std::string id;
                 iss >> id;
                 try {
-                    auto config = arbiter::master_constitution();
-                    config.name = id;
-                    orch.create_agent(id, std::move(config));
-                    push_status("Created: " + id + " (default config)\n"
+                    core::AgentSpec spec;
+                    spec.id = id;
+                    spec.description = "Custom v2 agent";
+                    spec.model = core::default_v2_model();
+                    spec.tools = {"read_file", "write_file", "list_files", "workspace_map", "fetch_url"};
+                    orch.create_agent(id, std::move(spec), dir + "/agents");
+                    push_status("Created: " + id + " (v2 AgentSpec)\n"
                                       "Edit ~/.arbiter/agents/" + id + ".json to customize");
                 } catch (const std::exception& e) {
                     push_status("ERR: " + std::string(e.what()));
@@ -491,7 +441,7 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
             if (cmd == "remove") {
                 std::string id;
                 iss >> id;
-                orch.remove_agent(id);
+                orch.remove_agent(id, dir + "/agents");
                 push_status("Removed: " + id);
                 if (current_agent == id) current_agent = "index";
                 return;
@@ -501,7 +451,7 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                 iss >> id;
                 if (id.empty()) id = current_agent;
                 try {
-                    orch.get_agent(id).reset_history();
+                    orch.reset_history(pane.conversation_id, id);
                     push_status("History cleared: " + id);
                     conversation_store.save_async(pane.conversation_id, orch);
                 } catch (const std::exception& e) {
@@ -514,9 +464,8 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                 iss >> id;
                 if (id.empty()) id = current_agent;
                 try {
-                    auto& agent = orch.get_agent(id);
-                    if (agent.force_compact()) {
-                        auto note = agent.take_compaction_notice();
+                    std::string note;
+                    if (orch.compact_history(pane.conversation_id, id, &note)) {
                         push_status(note.empty()
                             ? ("Compacted: " + id)
                             : note);
@@ -545,7 +494,10 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                     push_status("ERR: no agent '" + id + "'");
                     return;
                 }
-                std::string lid = loops.start(orch, id, prompt, &output_queue);
+                auto base_opts = build_pane_turn_options(pane);
+                std::string lid = loops.start(
+                    orch, pane.conversation_id, id, prompt,
+                    std::move(base_opts), &output_queue);
                 push_status("Loop started: " + lid + " (agent: " + id + ")");
                 return;
             }
@@ -666,13 +618,15 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                                   "\n[END FETCHED]\n";
                 try {
                     thinking.start("generating");
-                    auto resp = orch.send(current_agent, msg);
+                    auto topts = build_pane_turn_options(pane);
+                    auto resp = orch.run_turn(pane.conversation_id, current_agent, msg, topts);
                     thinking.stop();
                     if (resp.ok) {
                         push_md(resp.content);
                     } else {
                         output_queue.push_prose_msg("ERR: " + resp.error, StyleId::Error);
                     }
+                    conversation_store.save_async(pane.conversation_id, orch);
                 } catch (const std::exception& ex) {
                     thinking.stop();
                     push_err("ERR: " + std::string(ex.what()));
@@ -769,8 +723,13 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                     push_status("Usage: /search <query> [top=N]");
                     return;
                 }
+                auto search_inv = make_search_invoker(api_opts);
+                if (!search_inv) {
+                    push_err("ERR: web search not configured (set BRAVE_API_KEY)");
+                    return;
+                }
                 thinking.start("searching");
-                std::string body = orch.web_search(query, top_n);
+                std::string body = search_inv(query, top_n);
                 thinking.stop();
                 if (body.size() >= 4 && body.compare(0, 4, "ERR:") == 0) {
                     push_err(body);
@@ -786,13 +745,15 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                 msg += "[END SEARCH]\n";
                 try {
                     thinking.start("generating");
-                    auto resp = orch.send(current_agent, msg);
+                    auto topts = build_pane_turn_options(pane);
+                    auto resp = orch.run_turn(pane.conversation_id, current_agent, msg, topts);
                     thinking.stop();
                     if (resp.ok) {
                         push_md(resp.content);
                     } else {
                         output_queue.push_prose_msg("ERR: " + resp.error, StyleId::Error);
                     }
+                    conversation_store.save_async(pane.conversation_id, orch);
                 } catch (const std::exception& ex) {
                     thinking.stop();
                     push_err("ERR: " + std::string(ex.what()));
@@ -803,11 +764,8 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                 std::string id, model;
                 iss >> id >> model;
                 if (id.empty()) {
-                    std::string current_model;
-                    try {
-                        current_model = orch.get_agent(current_agent).config().model;
-                    } catch (...) {}
-                    auto items = menu_items_models(current_model);
+                    std::string cur_model = orch.get_agent_model(current_agent);
+                    auto items = menu_items_models(cur_model);
                     if (items.empty()) {
                         push_status(format_model_catalog_list());
                         return;
@@ -818,7 +776,7 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                         "\u2191\u2193 browse  Enter apply to " + current_agent
                             + "  Esc cancel",
                         std::move(items),
-                        current_model,
+                        cur_model,
                         current_agent,
                         /*max_width=*/72);
                     tui_begin_modal_dim();
@@ -827,8 +785,7 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                 }
                 if (model.empty()) {
                     try {
-                        const auto& agent = orch.get_agent(id);
-                        const std::string& cur = agent.config().model;
+                        const std::string cur = orch.get_agent_spec(id).model;
                         const int window = context_window_for_model(cur);
                         std::string msg = id + " model: " + cur
                             + "  ctx=" + format_context_window(window);
@@ -848,7 +805,8 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                     return;
                 }
                 try {
-                    orch.get_agent(id).config_mut().model = model;
+                    orch.set_agent_model(id, model);
+                    if (current_agent == id) current_model = model;
                     const int window = context_window_for_model(model);
                     std::string msg = id + " model -> " + model
                         + "  ctx=" + format_context_window(window);
@@ -1086,36 +1044,10 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                 return;
             }
             if (cmd == "plan") {
-                std::string subcmd;
-                iss >> subcmd;
-                if (subcmd != "execute") {
-                    push_status("Usage: /plan execute <path>\n"
-                                      "  Runs a plan file produced by /agent compass, executing each\n"
-                                      "  phase sequentially and injecting prior outputs into dependents.");
-                    return;
-                }
-                std::string path;
-                iss >> path;
-                if (path.empty()) {
-                    push_status("Usage: /plan execute <path>");
-                    return;
-                }
-                push_sys("[plan] executing: " + path + "]");
-                auto result = orch.execute_plan(path,
-                    [&](const std::string& msg) {
-                        push_sys(msg);
-                    });
-                if (!result.ok) {
-                    push_err("[plan] failed: " + result.error);
-                } else {
-                    push_sys("[plan] complete — " +
-                             std::to_string(result.phases.size()) + " phase(s) executed]");
-                    // Print final phase output (the deliverable)
-                    if (!result.phases.empty()) {
-                        auto& [num, name, out] = result.phases.back();
-                        push_md(out);
-                    }
-                }
+                push_status(
+                    "Legacy /plan execution was replaced in v2 by native "
+                    "CoreRuntime delegation (spawn_agent / spawn_parallel) "
+                    "and /v1/reconcile.");
                 return;
             }
             if (cmd == "help") {
@@ -1123,7 +1055,7 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                 std::getline(iss, topic);
                 if (!topic.empty() && topic[0] == ' ') topic.erase(0, 1);
                 if (!topic.empty()) {
-                    std::string result = orch.execute_slash_command(line, current_agent);
+                    std::string result = core::SessionRuntime::help_topic(topic);
                     push_status(result.empty()
                         ? "Unknown help topic '" + topic + "'"
                         : result);
@@ -1651,21 +1583,6 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                 return;
             }
 
-            {
-                if (is_remote()) {
-                    push_status(
-                        "ERR: /" + cmd + " is not available in remote "
-                        "(--connect) mode — run it on the API host or use "
-                        "an HTTP-backed equivalent");
-                    return;
-                }
-                std::string result = orch.execute_slash_command(line, current_agent);
-                if (!result.empty()) {
-                    push_status(result);
-                    return;
-                }
-            }
-
             push_status("Unknown command. /help for list.");
             return;
         }
@@ -1732,62 +1649,17 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
             }
 
             arbiter::StreamRenderer renderer(master_stream_policy(cfg), output_queue);
-            StreamIterationGuard stream_guard(orch, renderer);
-            ApiResponse resp;
-            if (attachments.empty()) {
-                resp = orch.send_streaming(current_agent, line,
-                    [&](const std::string& chunk) { renderer.feed(chunk); },
-                    pane.original_task);
-            } else {
-                std::vector<ContentPart> parts;
-                if (!line.empty()) {
-                    ContentPart text;
-                    text.kind = ContentPart::TEXT;
-                    text.text = line;
-                    parts.push_back(std::move(text));
-                }
-                for (auto& att : attachments) {
-                    ContentPart img;
-                    img.kind = ContentPart::IMAGE;
-                    img.media_type = att.media_type;
-                    img.image_data = std::move(att.image_data);
-                    parts.push_back(std::move(img));
-                }
-                if (parts.empty()) {
-                    // Should not happen — image-only still has IMAGE parts.
-                    ContentPart text;
-                    text.kind = ContentPart::TEXT;
-                    text.text = "(image input)";
-                    parts.push_back(std::move(text));
-                }
-                resp = orch.send_streaming(current_agent, std::move(parts),
-                    [&](const std::string& chunk) { renderer.feed(chunk); },
-                    pane.original_task);
-            }
+            auto parts = build_user_parts(line, std::move(attachments));
+            auto topts = build_pane_turn_options(pane, &renderer, std::move(parts));
+            auto res = orch.run_turn(pane.conversation_id, current_agent, line, topts);
             renderer.flush();
-            // Per-tool ToolSegment rows already reflect the turn; finalize
-            // only clears the mid-separator spinner.
             tool_indicator.finalize();
-            // md.flush() guarantees the stream ended on `\n`; one more gives
-            // exactly one blank line before the next message.
             output_queue.end_message();
-            // Stash the raw agent response (or error) so start_pane_thread's
-            // post-handle hook can flow it back to the parent when this is
-            // a delegated pane.  Written regardless of resp.ok so the
-            // parent sees the failure, not silence.
-            pane.last_response = resp.ok ? resp.content
-                                         : ("ERR: " + resp.error);
-            update_pane_original_task(pane, line, resp);
-            try {
-                auto note = orch.get_agent(current_agent).take_compaction_notice();
-                if (!note.empty()) push_status(note);
-            } catch (...) {}
-            if (!resp.ok) {
-                output_queue.push_prose_msg("ERR: " + resp.error, StyleId::Error);
+            pane.last_response = res.ok ? res.content
+                                        : ("ERR: " + res.error);
+            if (!res.ok) {
+                output_queue.push_prose_msg("ERR: " + res.error, StyleId::Error);
             }
-            // Durable per-turn autosave: coalesces onto the store's
-            // background thread so a crash never loses more than the
-            // in-flight turn, without stalling the input loop on JSON I/O.
             conversation_store.save_async(pane.conversation_id, orch);
         } catch (const std::exception& e) {
             output_queue.clear_live_prose();

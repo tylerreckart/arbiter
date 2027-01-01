@@ -213,6 +213,7 @@ set(ARBITER_SOURCES
     src/core/jit_synthesizer.cpp
     src/core/runtime.cpp
     src/core/cli_runner.cpp
+    src/core/session_runtime.cpp
     src/advisor_gate.cpp
     src/advisor.cpp
     src/presence.cpp
@@ -515,6 +516,10 @@ add_library(arbiter_core STATIC
     src/core/jit_synthesizer.cpp
     src/core/runtime.cpp
     src/core/cli_runner.cpp
+    src/core/session_runtime.cpp
+    src/context_compaction.cpp
+    src/model_catalog.cpp
+    src/model_context.cpp
     src/api_client.cpp
     src/circuit_breaker.cpp
     src/metrics.cpp
@@ -1122,18 +1127,12 @@ if(INDEX_BUILD_TESTS)
     # holds a ConversationStore reference.
     add_executable(unit_history_sidebar
         tests/test_history_sidebar.cpp
-        tests/orchestrator_session_stub.cpp
         src/tui/history_sidebar.cpp
         src/repl/conversation_store.cpp
         src/repl/conversation_titling.cpp
         src/repl/layout_snapshot.cpp
         src/tenant_store.cpp
         src/atomic_file.cpp
-        src/workspace_root.cpp
-        src/json.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
         src/styled_text.cpp
         src/theme.cpp
         src/tui/tui_design.cpp
@@ -1146,6 +1145,7 @@ if(INDEX_BUILD_TESTS)
         ${SQLite3_INCLUDE_DIRS}
     )
     target_link_libraries(unit_history_sidebar PRIVATE
+        arbiter_core
         Threads::Threads
         CURL::libcurl
         OpenSSL::SSL
@@ -1169,17 +1169,11 @@ if(INDEX_BUILD_TESTS)
     # Orchestrator session methods — see tests/orchestrator_session_stub.cpp.
     add_executable(unit_conversation_store
         tests/test_conversation_store.cpp
-        tests/orchestrator_session_stub.cpp
         src/repl/conversation_store.cpp
         src/repl/conversation_titling.cpp
         src/repl/layout_snapshot.cpp
         src/tenant_store.cpp
         src/atomic_file.cpp
-        src/workspace_root.cpp
-        src/json.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
         src/styled_text.cpp
         src/theme.cpp
         src/tui/tui_design.cpp
@@ -1192,6 +1186,7 @@ if(INDEX_BUILD_TESTS)
         ${SQLite3_INCLUDE_DIRS}
     )
     target_link_libraries(unit_conversation_store PRIVATE
+        arbiter_core
         Threads::Threads
         CURL::libcurl
         OpenSSL::SSL
@@ -1202,17 +1197,11 @@ if(INDEX_BUILD_TESTS)
 
     add_executable(unit_conversation_folders
         tests/test_conversation_folders.cpp
-        tests/orchestrator_session_stub.cpp
         src/repl/conversation_store.cpp
         src/repl/conversation_titling.cpp
         src/repl/layout_snapshot.cpp
         src/tenant_store.cpp
         src/atomic_file.cpp
-        src/workspace_root.cpp
-        src/json.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
         src/styled_text.cpp
         src/theme.cpp
         src/tui/tui_design.cpp
@@ -1225,6 +1214,7 @@ if(INDEX_BUILD_TESTS)
         ${SQLite3_INCLUDE_DIRS}
     )
     target_link_libraries(unit_conversation_folders PRIVATE
+        arbiter_core
         Threads::Threads
         CURL::libcurl
         OpenSSL::SSL
@@ -1233,30 +1223,13 @@ if(INDEX_BUILD_TESTS)
     )
     add_test(NAME unit_conversation_folders COMMAND unit_conversation_folders)
 
-    # --- Autosave tests: exercise save_async/flush against a real (but
-    # network-inert) Orchestrator. Needs ApiClient's real constructor, so
-    # this links api_client.cpp + its own deps — see
-    # tests/orchestrator_constructible_stub.cpp for why that's still far
-    # short of the full orchestrator.cpp dependency chain.
     add_executable(unit_conversation_store_autosave
         tests/test_conversation_store_autosave.cpp
-        tests/orchestrator_constructible_stub.cpp
         src/repl/conversation_store.cpp
         src/repl/conversation_titling.cpp
         src/repl/layout_snapshot.cpp
         src/tenant_store.cpp
         src/atomic_file.cpp
-        src/workspace_root.cpp
-        src/json.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/intent.cpp
-        src/intent_route.cpp
-        src/embed_route.cpp
-        src/embed_onnx_stub.cpp
-        src/decision.cpp
-        src/logger.cpp
         src/styled_text.cpp
         src/theme.cpp
         src/tui/tui_design.cpp
@@ -1269,6 +1242,7 @@ if(INDEX_BUILD_TESTS)
         ${SQLite3_INCLUDE_DIRS}
     )
     target_link_libraries(unit_conversation_store_autosave PRIVATE
+        arbiter_core
         Threads::Threads
         CURL::libcurl
         OpenSSL::SSL

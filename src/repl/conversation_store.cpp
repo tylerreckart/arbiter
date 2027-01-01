@@ -1,9 +1,8 @@
 #include "repl/conversation_store.h"
 
-#include "agent_conversation.h"
 #include "atomic_file.h"
+#include "core/session_runtime.h"
 #include "json.h"
-#include "orchestrator.h"
 #include "workspace_root.h"
 #include "repl/conversation_titling.h"
 #include "repl/layout_snapshot.h"
@@ -252,7 +251,7 @@ void ConversationStore::autosave_timer_loop() {
 void ConversationStore::save_worker_loop() {
     for (;;) {
         std::string id;
-        Orchestrator* orch = nullptr;
+        core::SessionRuntime* runtime = nullptr;
         {
             std::unique_lock<std::mutex> lk(async_mu_);
             async_cv_.wait(lk, [&] {
@@ -261,16 +260,16 @@ void ConversationStore::save_worker_loop() {
 
             if (pending_saves_.empty() && periodic_due_) {
                 periodic_due_ = false;
-                if (last_orch_ && !dirty_ids_.empty()) {
+                if (last_runtime_ && !dirty_ids_.empty()) {
                     for (const auto& did : dirty_ids_)
-                        pending_saves_[did] = last_orch_;
+                        pending_saves_[did] = last_runtime_;
                 }
             }
 
             if (pending_saves_.empty() && stop_) {
-                if (last_orch_ && !dirty_ids_.empty()) {
+                if (last_runtime_ && !dirty_ids_.empty()) {
                     for (const auto& did : dirty_ids_)
-                        pending_saves_[did] = last_orch_;
+                        pending_saves_[did] = last_runtime_;
                 }
                 if (pending_saves_.empty()) return;
             }
@@ -279,12 +278,12 @@ void ConversationStore::save_worker_loop() {
 
             auto it = pending_saves_.begin();
             id = it->first;
-            orch = it->second;
+            runtime = it->second;
             pending_saves_.erase(it);
             busy_ = true;
         }
 
-        if (orch) save(id, *orch);
+        if (runtime) save(id, *runtime);
 
         {
             std::lock_guard<std::mutex> lk(async_mu_);
@@ -296,20 +295,22 @@ void ConversationStore::save_worker_loop() {
     }
 }
 
-void ConversationStore::save_async(const std::string& id, Orchestrator& orch) {
+void ConversationStore::save_async(const std::string& id,
+                                   core::SessionRuntime& runtime) {
     {
         std::lock_guard<std::mutex> lk(async_mu_);
-        last_orch_ = &orch;
+        last_runtime_ = &runtime;
         dirty_ids_.insert(id);
-        pending_saves_[id] = &orch;
+        pending_saves_[id] = &runtime;
     }
     async_cv_.notify_all();
 }
 
-void ConversationStore::mark_dirty(const std::string& id, Orchestrator& orch) {
+void ConversationStore::mark_dirty(const std::string& id,
+                                   core::SessionRuntime& runtime) {
     {
         std::lock_guard<std::mutex> lk(async_mu_);
-        last_orch_ = &orch;
+        last_runtime_ = &runtime;
         dirty_ids_.insert(id);
     }
     async_cv_.notify_all();
@@ -317,9 +318,9 @@ void ConversationStore::mark_dirty(const std::string& id, Orchestrator& orch) {
 
 void ConversationStore::flush() {
     std::unique_lock<std::mutex> lk(async_mu_);
-    if (last_orch_) {
+    if (last_runtime_) {
         for (const auto& did : dirty_ids_)
-            pending_saves_[did] = last_orch_;
+            pending_saves_[did] = last_runtime_;
     }
     if (!pending_saves_.empty()) {
         lk.unlock();
@@ -955,16 +956,14 @@ std::string ConversationStore::create_or_reuse_for(
     return create_unlocked(cwd, folder_id);
 }
 
-bool ConversationStore::load(const std::string& id, Orchestrator& orch) {
+bool ConversationStore::load(const std::string& id, core::SessionRuntime& runtime) {
     const std::string raw = session_json(id);
-    ConversationScope scope(id);
     if (raw.empty()) return false;
-    return orch.load_session_json(raw);
+    return runtime.load_session_json(id, raw);
 }
 
-void ConversationStore::save(const std::string& id, Orchestrator& orch) {
-    ConversationScope scope(id);
-    const std::string raw = orch.session_to_json();
+void ConversationStore::save(const std::string& id, core::SessionRuntime& runtime) {
+    const std::string raw = runtime.session_to_json(id);
     const int64_t cid = parse_id(id);
     if (cid <= 0) return;
 
@@ -1159,12 +1158,12 @@ void ConversationStore::enqueue_title_job(const std::string& id,
                                           const std::string& user_msg,
                                           const std::string& assistant_msg,
                                           const std::string& model,
-                                          Orchestrator& orch) {
+                                          core::SessionRuntime& runtime) {
     if (is_titled(id)) return;
     {
         std::lock_guard<std::mutex> lk(title_mu_);
         title_queue_.push_back(
-            TitleJob{id, user_msg, assistant_msg, model, &orch});
+            TitleJob{id, user_msg, assistant_msg, model, &runtime});
     }
     title_cv_.notify_all();
 }
@@ -1209,7 +1208,7 @@ void ConversationStore::run_title_job(const TitleJob& job) {
     const std::string prompt = build_title_prompt(job.user_msg, job.assistant_msg);
     const std::string model = job.model;
 
-    std::shared_ptr<ApiClient> client = job.orch->make_side_client();
+    std::shared_ptr<ApiClient> client = job.runtime->make_side_client();
 
     auto prom = std::make_shared<std::promise<std::string>>();
     std::future<std::string> fut = prom->get_future();

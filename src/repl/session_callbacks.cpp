@@ -2,10 +2,8 @@
 #include "repl/session_internal.h"
 #include "cli.h"
 #include "cli_helpers.h"
-#include "orchestrator.h"
-#include "agent_conversation.h"
+#include "core/session_runtime.h"
 #include "commands.h"
-#include "constitution.h"
 #include "markdown.h"
 #include "stream_renderer.h"
 #include "render_policy.h"
@@ -308,214 +306,153 @@ std::unique_ptr<Pane> ReplSession::make_pane() {
 }
 
 void ReplSession::install_orch_callbacks() {
-    // Provider reasoning/thinking → collapsible ThinkingSegment (when emitted).
-    // Header ThinkingIndicator remains the wait-state spinner for all models.
-    // When an assistant message already exists (tool / nested phase), also
-    // persist onto the pane agent so conversation switch rebuilds the rows.
-    orch.client().set_reasoning_callback([&](const std::string& delta) {
-        Pane* p = g_active_pane;
-        if (!p) return;
-        p->output_queue.push_thinking(delta, p->current_agent);
-        orch.append_thinking(p->current_agent, delta);
-    });
+    // v2 CoreRuntime delivers all turn events through per-turn EventCallback
+    // wired by build_pane_turn_options(). Nothing process-global to register.
+}
 
-    // ── Orchestrator callbacks ─────────────────────────────────────────────
-    // All pane-facing callbacks route through g_active_pane (thread-local),
-    // which each pane's exec thread sets at startup. /parallel workers pin
-    // the same pane via worker_pane_binder.
-    orch.set_progress_callback([&](const std::string& agent_id,
-                                    const std::string& content) {
-        Pane* p = g_active_pane;
-        if (!p) return;
-        // One header per distinct sub-agent per master turn (not every API
-        // iteration — that was flooding scroll with repeated → agent rows).
-        if (p->last_interim_agent != agent_id) {
-            p->output_queue.push_prose({arbiter::styled_interim_header(agent_id)});
-            p->last_interim_agent = agent_id;
-        }
-        arbiter::StreamRenderer renderer(arbiter::kInterim, p->output_queue);
-        renderer.feed(content);
-        renderer.flush();
-    });
-    orch.set_tool_status_callback([&](const arbiter::ToolActivityEvent& ev) {
-        // Apply todo state before rewriting the user-visible label so
-        // `todo:start 14` can resolve to the title for the timeline row.
-        arbiter::ToolActivityEvent view = ev;
-        std::string trace_label = ev.label;
-        if (ev.phase == arbiter::ToolActivityEvent::Phase::Finished) {
-            if (ev.label.rfind("todo:", 0) == 0) {
-                trace_label = sidebar.persist_todo_label(ev.label);
-                sidebar.record_tool(ev.label, ev.ok, ev.result_preview);
-                view.label = sidebar.friendly_todo_label(ev.label);
-            } else {
-                sidebar.record_tool(ev.label, ev.ok, ev.result_preview);
+core::SessionTurnOptions ReplSession::build_pane_turn_options(
+    Pane& pane,
+    StreamRenderer* renderer,
+    std::vector<ContentPart> user_parts) {
+    core::SessionTurnOptions topts;
+    topts.workspace_root = conversation_store.resolved_workspace_root(pane.conversation_id);
+    if (topts.workspace_root.empty()) {
+        std::error_code ec;
+        topts.workspace_root = fs::current_path(ec).string();
+    }
+    topts.user_parts = std::move(user_parts);
+    topts.stream = (renderer != nullptr);
+    topts.enable_intent_routing = true;
+    topts.cancel = std::atomic_load(&pane.turn_cancel);
+    topts.confirm = [this](const ConfirmRequest& req) -> bool {
+        return interactive_prompts.request_confirm(req);
+    };
+
+    auto& bcfg = topts.tools_cfg;
+    bcfg.confirm = topts.confirm;
+    bcfg.allow_fs_read = true;
+    bcfg.allow_fetch = true;
+    if (api_opts.sandbox) {
+        SandboxManager* sb = api_opts.sandbox;
+        const int64_t tid = conversation_store.tenant_id();
+        bcfg.exec_invoker = [sb, tid](const std::string& command) -> std::string {
+            auto r = sb->exec(tid, command);
+            if (!r.ok && !r.error.empty()) return "ERR: " + r.error;
+            std::string out = r.output;
+            if (r.exit_status != 0) {
+                if (!out.empty() && out.back() != '\n') out += "\n";
+                out += "[exit " + std::to_string(r.exit_status) + "]";
             }
-        } else if (view.label.rfind("todo:", 0) == 0) {
-            view.label = sidebar.friendly_todo_label(ev.label);
-        }
+            return out;
+        };
+        bcfg.allow_host_exec = false;
+    } else {
+        bcfg.allow_host_exec = cfg.exec_allowed && !api_opts.sandbox_enabled;
+    }
+    bcfg.search_invoker = make_search_invoker(api_opts);
+    bcfg.mcp_invoker = make_mcp_invoker(api_opts, [](const std::string& m) {
+        std::fprintf(stderr, "[tui-mcp] %s\n", m.c_str());
+    });
 
-        Pane* p = g_active_pane;
-        if (p) {
-            // In-scroll timeline row (Started creates, Finished updates).
+    if (renderer) {
+        topts.on_text_delta = [renderer](const std::string& delta) {
+            renderer->feed(delta);
+        };
+    }
+
+    Pane* p = &pane;
+    const std::string conv_id = pane.conversation_id;
+    const std::string pane_agent = pane.current_agent;
+    topts.on_event = [this, p, conv_id, pane_agent](const core::RuntimeEvent& ev) {
+        using K = core::RuntimeEvent::Kind;
+        switch (ev.kind) {
+        case K::TurnStart:
+            if (ev.depth == 0) fleet.clear();
+            p->thinking.start();
+            fleet.on_stream_start(ev.agent_id, ev.stream_id, ev.depth, {},
+                                  conv_id, pane_agent);
+            fleet.on_agent_start(ev.agent_id, ev.stream_id, ev.depth);
+            if (pump_notify) pump_notify();
+            break;
+        case K::ThinkingDelta:
+            if (!ev.text.empty()) {
+                p->output_queue.push_thinking(ev.text, ev.agent_id);
+                if (pump_notify) pump_notify();
+            }
+            break;
+        case K::ToolStart: {
+            ToolActivityEvent view;
+            view.phase = ToolActivityEvent::Phase::Started;
+            view.id = ev.tool_call_id;
+            view.agent_id = ev.agent_id;
+            view.label = ev.tool_name;
+            view.kind = ev.tool_name;
+            view.detail = ev.tool_args;
             p->output_queue.push_tool(view);
-            // Do NOT call begin() here — turn entry already arms the spinner.
-            // begin() zeroes counters, so N tools would always display as "1".
-            if (ev.phase == arbiter::ToolActivityEvent::Phase::Started) {
-                p->tool_indicator.on_started();
-            } else if (ev.phase == arbiter::ToolActivityEvent::Phase::Finished) {
-                p->tool_indicator.bump(view.label, ev.ok);
-            }
+            p->tool_indicator.on_started();
+            fleet.on_tool_call(ev.stream_id, ev.tool_name, true);
+            if (pump_notify) pump_notify();
+            break;
         }
-        fleet.on_tool_call(orch.current_stream_id(), view.label,
-                           ev.phase == arbiter::ToolActivityEvent::Phase::Started);
-        if (pump_notify) pump_notify();
-        if (ev.phase == arbiter::ToolActivityEvent::Phase::Finished) {
-            // Persist for conversation-switch replay.  Pane history is what
-            // apply_conversation_to_pane rebuilds (usually "index"), so the
-            // pane agent always gets the row.  When a nested /agent dispatched
-            // the tool, also mirror onto that child so its own history stays
-            // accurate if inspected later.  Store the friendly label so
-            // replayed chrome never surfaces bare todo ids.
-            if (p) {
-                arbiter::ToolTraceEntry te;
-                te.id = view.id;
-                te.label = trace_label;
-                te.kind = view.kind;
-                te.detail = view.detail;
-                te.ok = view.ok;
-                te.result_preview = view.result_preview;
-                orch.append_tool_trace(p->current_agent, te);
-                if (!ev.agent_id.empty() && ev.agent_id != p->current_agent) {
-                    orch.append_tool_trace(ev.agent_id, std::move(te));
+        case K::ToolEnd: {
+            ToolActivityEvent view;
+            view.phase = ToolActivityEvent::Phase::Finished;
+            view.id = ev.tool_call_id;
+            view.agent_id = ev.agent_id;
+            view.label = ev.tool_name;
+            view.kind = ev.tool_name;
+            view.detail = ev.tool_args;
+            view.ok = ev.ok;
+            view.result_preview = ev.text.size() > 200
+                ? ev.text.substr(0, 197) + "..."
+                : ev.text;
+            sidebar.record_tool(view.label, view.ok, view.result_preview);
+            p->output_queue.push_tool(view);
+            p->tool_indicator.bump(view.label, view.ok);
+            fleet.on_tool_call(ev.stream_id, ev.tool_name, false);
+            if (pump_notify) pump_notify();
+            break;
+        }
+        case K::IntentRouted: {
+            auto line = styled_intent_event_line(
+                ev.intent.kind, ev.intent.source, ev.intent.target_agent,
+                /*applied=*/!ev.intent.target_agent.empty());
+            if (line) {
+                p->output_queue.push_prose({std::move(*line)});
+                p->output_queue.end_message();
+            }
+            if (pump_notify) pump_notify();
+            break;
+        }
+        case K::TurnEnd: {
+            ApiResponse synth;
+            synth.ok = ev.ok;
+            synth.input_tokens = ev.input_tokens;
+            synth.output_tokens = ev.output_tokens;
+            synth.has_cost = ev.has_cost;
+            synth.cost_usd = ev.cost_usd;
+            if (ev.input_tokens + ev.output_tokens > 0) {
+                sidebar.record_turn(ev.agent_id, ev.model, synth);
+                fleet.on_token_usage(ev.stream_id, ev.input_tokens, ev.output_tokens);
+                if (!conv_id.empty()) {
+                    conversation_store.add_tokens(
+                        conv_id, ev.input_tokens + ev.output_tokens);
                 }
             }
+            fleet.on_stream_end(
+                ev.stream_id,
+                ev.ok ? FleetTree::Terminal::Ok : FleetTree::Terminal::Failed);
+            if (pump_notify) pump_notify();
+            break;
         }
-    });
-    orch.set_cost_callback([&](const std::string& agent_id,
-                                 const std::string& model,
-                                 const arbiter::ApiResponse& resp) {
-        sidebar.record_turn(agent_id, model, resp);
-        fleet.on_token_usage(orch.current_stream_id(),
-                             resp.input_tokens, resp.output_tokens);
-        // Prefer the ConversationScope key — cost_cb runs on the pane exec
-        // thread inside handle_line()'s scope, even when g_active_pane is unset
-        // (e.g. nested /parallel workers that re-pin late).
-        const std::string& cid = arbiter::agent_conversation_key();
-        const int delta = resp.input_tokens + resp.output_tokens;
-        if (delta > 0 && !cid.empty()) {
-            conversation_store.add_tokens(cid, delta);
+        case K::TextDelta:
+        case K::AgentSpawned:
+        case K::AgentTeardown:
+            break;
         }
-        if (pump_notify) pump_notify();
-    });
-    orch.set_agent_start_callback([&](const std::string& agent_id) {
-        Pane* p = g_active_pane;
-        if (p) p->thinking.start();
-        fleet.on_agent_start(agent_id, orch.current_stream_id(),
-                             orch.current_stream_depth());
-        if (pump_notify) pump_notify();
-    });
-    orch.set_stream_start_callback([&](const std::string& agent_id,
-                                         int stream_id,
-                                         int depth) {
-        if (depth == 0) fleet.clear();
-        Pane* p = g_active_pane;
-        const std::string conv = p ? p->conversation_id : std::string{};
-        const std::string pane_agent = p ? p->current_agent : std::string{};
-        fleet.on_stream_start(agent_id, stream_id, depth, {}, conv, pane_agent);
-        if (pump_notify) pump_notify();
-    });
-    orch.set_stream_end_callback([&](const std::string& /*agent_id*/,
-                                       int stream_id,
-                                       Orchestrator::StreamEndStatus status) {
-        using Term = FleetTree::Terminal;
-        const Term how = status == Orchestrator::StreamEndStatus::Ok
-            ? Term::Ok
-            : status == Orchestrator::StreamEndStatus::Cancelled
-                ? Term::Cancelled
-                : Term::Failed;
-        fleet.on_stream_end(stream_id, how);
-        if (pump_notify) pump_notify();
-    });
-    // Mid-turn durability: after each committed model iteration and each
-    // tool-result envelope, queue an autosave so quit/cancel/SIGKILL cannot
-    // drop completed tool work that is already in histories_.
-    orch.set_history_checkpoint_callback([&]() {
-        const std::string& cid = arbiter::agent_conversation_key();
-        if (cid.empty()) return;
-        conversation_store.save_async(cid, orch);
-    });
-    orch.set_escalation_callback([&](const std::string& agent_id,
-                                      int /*stream_id*/,
-                                      const std::string& reason) {
-        Pane* p = g_active_pane;
-        if (!p) return;
-        // Single halt chrome — advisor gate_halt/gate_budget are suppressed
-        // below so escalation owns the user-visible banner.
-        p->output_queue.push_prose(
-            {arbiter::styled_advisor_halt_line(agent_id, reason)});
-        p->output_queue.end_message();
-    });
+    };
 
-    orch.set_intent_callback([&](const arbiter::Orchestrator::IntentEvent& ev) {
-        Pane* p = g_active_pane;
-        if (!p) return;
-        auto line = arbiter::styled_intent_event_line(
-            ev.intent.kind, ev.intent.source, ev.intent.target_agent, ev.applied);
-        if (!line) return;
-        p->output_queue.push_prose({std::move(*line)});
-        p->output_queue.end_message();
-    });
-
-    orch.set_presence_event_callback([&](const arbiter::Orchestrator::PresenceEvent& ev) {
-        Pane* p = g_active_pane;
-        if (!p) return;
-        if (ev.kind != "context") return;  // silent reviews stay quiet
-        p->output_queue.push_prose(
-            {arbiter::styled_presence_line(ev.watcher_id, ev.detail)});
-        p->output_queue.end_message();
-    });
-
-    orch.set_advisor_event_callback([&](const arbiter::Orchestrator::AdvisorEvent& ev) {
-        Pane* p = g_active_pane;
-        if (!p) return;
-        // Quiet success; halt/budget paint once via escalation_callback.
-        if (ev.kind == "gate_continue" ||
-            ev.kind == "gate_halt" ||
-            ev.kind == "gate_budget") {
-            return;
-        }
-        if (ev.kind == "consult") {
-            p->output_queue.push_prose(
-                {arbiter::styled_advisor_consult_line(ev.agent_id, ev.detail)});
-            p->output_queue.end_message();
-            return;
-        }
-        if (ev.kind == "gate_redirect") {
-            p->output_queue.push_prose(
-                {arbiter::styled_advisor_redirect_line(ev.agent_id, ev.detail)});
-            p->output_queue.end_message();
-            return;
-        }
-        // Unknown advisor kinds: keep a soft activity fallback.
-        arbiter::StyleId style = arbiter::StyleId::System;
-        std::string text = "[" + ev.kind + ": " + ev.agent_id + "]";
-        if (!ev.detail.empty()) {
-            std::string detail = ev.detail;
-            if (detail.size() > 200) { detail.resize(197); detail += "..."; }
-            text += " " + detail;
-        }
-        p->output_queue.push_prose(
-            {arbiter::styled_activity_line(std::move(text), style)});
-        p->output_queue.end_message();
-    });
-
-    orch.set_confirm_callback([&](const arbiter::ConfirmRequest& req) -> bool {
-        return interactive_prompts.request_confirm(req);
-    });
-
-    // Streamed ```diff pause is wired per-pane in make_pane() via
-    // OutputQueue::set_diff_review_hooks (blocks the producer until answered).
-
+    return topts;
 }
 
 std::string ReplSession::spawn_pane(const std::string& req_agent,

@@ -2,10 +2,8 @@
 #include "repl/session_internal.h"
 #include "cli.h"
 #include "cli_helpers.h"
-#include "orchestrator.h"
-#include "agent_conversation.h"
+#include "core/session_runtime.h"
 #include "commands.h"
-#include "constitution.h"
 #include "markdown.h"
 #include "stream_renderer.h"
 #include "render_policy.h"
@@ -110,10 +108,9 @@ void ReplSession::scroll_pane(Pane& pane, int direction, int step) {
             pane.scroll_offset = std::min(pane.scroll_offset + step, max_off);
             if (pane.scroll_offset >= max_off && pane.scroll && pane.scroll->has_gap()) {
                 try {
-                    ConversationScope scope(pane.conversation_id);
                     const std::string& agent = pane.current_agent.empty()
                         ? "index" : pane.current_agent;
-                    const auto history = orch.get_agent_history(agent);
+                    const auto history = orch.get_agent_history(pane.conversation_id, agent);
                     arbiter::replay_load_previous_chunk(pane, history);
                 } catch (const std::exception&) {
                     // Unknown agent or a replay failure must not abort the

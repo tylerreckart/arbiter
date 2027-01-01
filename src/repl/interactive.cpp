@@ -4,8 +4,7 @@
 
 #include "cli_helpers.h"
 #include "logger.h"
-#include "orchestrator.h"
-#include "agent_conversation.h"
+#include "core/session_runtime.h"
 #include "api_server.h"
 #include "tenant_store.h"
 #include "scheduler.h"
@@ -454,11 +453,7 @@ void ReplSession::boot_layout_and_transcripts(bool restored) {
             if (!claim_pane_transcript_replay(replayed_bindings, id, agent)) {
                 return;
             }
-            ConversationScope scope(id);
-            // Replay the pane's bound agent (restored from layout.json), not
-            // always index — non-index panes would otherwise show the wrong
-            // transcript after relaunch.
-            const auto history = orch.get_agent_history(agent);
+            const auto history = orch.get_agent_history(id, agent);
             const size_t total = history.size();
             if (total > 0) {
                 any_history = true;
@@ -637,20 +632,6 @@ void ReplSession::run() {
                 orch.set_exec_disabled(true);
             }
         }
-        wire_orchestrator_tools(orch, api_opts, tenants, primary.id,
-                                tool_conversation_id);
-        // API wiring installs a capture-only /write interceptor (no host cwd).
-        // The interactive TUI persists to the active conversation's bound
-        // workspace directory after confirm — never the process launch cwd.
-        orch.set_write_interceptor(nullptr);
-        orch.set_workspace_root_provider([this]() -> std::string {
-            // Pane exec threads enter ConversationScope(p.conversation_id)
-            // before handle_line; that key is the authoritative binding.
-            const std::string& id = arbiter::agent_conversation_key();
-            if (id.empty()) return {};
-            return conversation_store.resolved_workspace_root(id);
-        });
-
         scheduler = std::make_unique<Scheduler>(&api_opts, &tenants, &notifications);
         scheduler->start();
     } else {
@@ -700,8 +681,8 @@ void ReplSession::run() {
     if (cfg.exec_allowed && !is_remote()) {
         std::vector<std::string> exec_agents;
         for (const auto& id : orch.list_agents_all()) {
-            for (const auto& cap : orch.get_constitution(id).capabilities) {
-                if (cap == "exec") { exec_agents.push_back(id); break; }
+            if (orch.get_agent_spec(id).allows_tool("exec")) {
+                exec_agents.push_back(id);
             }
         }
         if (!exec_agents.empty()) {

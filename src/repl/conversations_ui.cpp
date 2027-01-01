@@ -2,10 +2,8 @@
 #include "repl/session_internal.h"
 #include "cli.h"
 #include "cli_helpers.h"
-#include "orchestrator.h"
-#include "agent_conversation.h"
+#include "core/session_runtime.h"
 #include "commands.h"
-#include "constitution.h"
 #include "markdown.h"
 #include "stream_renderer.h"
 #include "render_policy.h"
@@ -153,8 +151,7 @@ void ReplSession::apply_conversation_to_pane(Pane& pane, const std::string& id, 
         }
 
         if (replay) {
-            ConversationScope scope(id);
-            const auto history = orch.get_agent_history("index");
+            const auto history = orch.get_agent_history(id, "index");
             const size_t total = history.size();
             arbiter::replay_transcript(pane, history, arbiter::replay_tail_begin(total), total);
             if (updates_sidebar) replay_sidebar_todos(sidebar, history);
@@ -218,10 +215,7 @@ void ReplSession::finish_switch_conversation(bool create_new, std::string explic
                 present_unlocked();
                 return;
             }
-            {
-                ConversationScope scope(after);
-                orch.reset_all_histories();
-            }
+            orch.reset_all_histories(after);
             history_sidebar.exit_focus();
             apply_conversation_to_pane(focused, after, /*replay=*/false);
             refresh_history_sidebar_entries();

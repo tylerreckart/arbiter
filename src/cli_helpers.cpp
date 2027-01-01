@@ -843,13 +843,9 @@ void wizard_step_starter_agents(
 
         // Adapt defaults so every installed starter works on first message.
         // If the starter's model refers to an unconfigured provider, swap in
-        // the master model.  If its advisor refers to an unconfigured one,
-        // drop it to unset (users can enter one explicitly if they want).
+        // the master model.
         if (!model_usable(s.config.model, keys) && !master_model.empty()) {
             s.config.model = master_model;
-        }
-        if (!model_usable(s.config.advisor_model, keys)) {
-            s.config.advisor_model.clear();
         }
 
         auto mdl = ui.input("Configure " + s.id,
@@ -862,25 +858,10 @@ void wizard_step_starter_agents(
                             s.config.model);
         if (mdl && !mdl->empty()) s.config.model = *mdl;
 
-        const std::string adv_display = s.config.advisor_model.empty()
-            ? "unset"
-            : s.config.advisor_model;
-        auto adv = ui.input("Configure " + s.id,
-                            {
-                                "Advisor model",
-                                "Use 'none' to unset. Press Enter to keep the current value.",
-                            },
-                            adv_display,
-                            false,
-                            s.config.advisor_model);
-        if (adv) {
-            std::string adv_lower = *adv;
-            for (auto& c : adv_lower) c = static_cast<char>(std::tolower((unsigned char)c));
-            if (adv_lower == "none") s.config.advisor_model.clear();
-            else if (!adv->empty())  s.config.advisor_model = *adv;
+        {
+            std::ofstream f(agents_dir + "/" + s.id + ".json");
+            f << s.config.to_json() << "\n";
         }
-
-        s.config.save(agents_dir + "/" + s.id + ".json");
         ++saved;
     }
 
