@@ -11,13 +11,8 @@
 
 namespace arbiter {
 
-class Orchestrator;
-
 class InFlightScope {
 public:
-    InFlightScope(InFlightRegistry& reg, std::string id,
-                  Orchestrator* orch, int64_t tenant_id,
-                  std::atomic<bool>* cancel_flag = nullptr);
     InFlightScope(InFlightRegistry& reg, std::string id,
                   ApiClient* client, std::shared_ptr<CancelToken> token,
                   int64_t tenant_id,

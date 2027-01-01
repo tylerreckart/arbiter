@@ -195,12 +195,9 @@ set(ARBITER_SOURCES
     src/tui/tty_guard.cpp
     src/tui/confirm_read.cpp
     src/api_client.cpp
-    src/agent.cpp
     src/model_catalog.cpp
     src/model_context.cpp
     src/context_compaction.cpp
-    src/constitution.cpp
-    src/orchestrator.cpp
     src/intent.cpp
     src/decision.cpp
     src/intent_route.cpp
@@ -214,9 +211,6 @@ set(ARBITER_SOURCES
     src/core/runtime.cpp
     src/core/cli_runner.cpp
     src/core/session_runtime.cpp
-    src/advisor_gate.cpp
-    src/advisor.cpp
-    src/presence.cpp
     src/api/auth.cpp
     src/api/event_logger.cpp
     src/api/http_request.cpp
@@ -1782,82 +1776,6 @@ if(INDEX_BUILD_TESTS)
     )
     add_test(NAME unit_a2a_http COMMAND unit_a2a_http)
 
-    # Constitution / prompt composer.  Pins the capability-bundle resolution
-    # and verifies that empty-capabilities still emits the legacy surface
-    # (back-compat for the master orchestrator).
-    add_executable(unit_constitution
-        tests/test_constitution.cpp
-        src/constitution.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-    )
-    target_include_directories(unit_constitution PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_constitution PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-    )
-    add_test(NAME unit_constitution COMMAND unit_constitution)
-
-    # Per-conversation Agent history isolation (ConversationScope / #40).
-    add_executable(unit_agent_conversation
-        tests/test_agent_conversation.cpp
-        src/agent.cpp
-        src/context_compaction.cpp
-        src/model_catalog.cpp
-        src/model_context.cpp
-        src/constitution.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-    )
-    target_include_directories(unit_agent_conversation PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_agent_conversation PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-        Threads::Threads
-    )
-    add_test(NAME unit_agent_conversation COMMAND unit_agent_conversation)
-
-    # Intent reroute history mirror: per-turn RAII + ConversationScope
-    # isolation so concurrent panes cannot clobber restore backups.
-    add_executable(unit_intent_history_mirror
-        tests/test_intent_history_mirror.cpp
-        src/agent.cpp
-        src/context_compaction.cpp
-        src/model_catalog.cpp
-        src/model_context.cpp
-        src/constitution.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-    )
-    target_include_directories(unit_intent_history_mirror PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_intent_history_mirror PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-        Threads::Threads
-    )
-    add_test(NAME unit_intent_history_mirror COMMAND unit_intent_history_mirror)
-
     # Context compaction: model-facing view, cut rules, threshold, session v2.
     add_executable(unit_context_compaction
         tests/test_context_compaction.cpp
@@ -1894,101 +1812,6 @@ if(INDEX_BUILD_TESTS)
         ${CMAKE_SOURCE_DIR}/third_party/doctest
     )
     add_test(NAME unit_model_catalog COMMAND unit_model_catalog)
-
-    # Advisor gate signal parser + provider-error sanitization.  The
-    # parser is the only thing translating an advisor's reply into a
-    # CONTINUE/REDIRECT/HALT decision; format drift here means the
-    # runtime gate silently misroutes.  run_advisor_gate is linked so
-    # the offline/dummy-key path can pin that provider bodies never
-    # leak into gate text/raw.
-    add_executable(unit_advisor_gate
-        tests/test_advisor_gate.cpp
-        src/advisor_gate.cpp
-        src/advisor.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-    )
-    target_include_directories(unit_advisor_gate PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_advisor_gate PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-    )
-    add_test(NAME unit_advisor_gate COMMAND unit_advisor_gate)
-
-    # Tool-loop budget: partial delegation results, the one final-answer
-    # call, constitution/env/depth precedence, and plans that continue
-    # past a capped phase. Scripted transport — no provider sockets.
-    add_executable(unit_tool_budget
-        tests/test_tool_budget.cpp
-        src/orchestrator.cpp
-        src/agent.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-        src/constitution.cpp
-        src/commands.cpp
-        src/advisor.cpp
-        src/advisor_gate.cpp
-        src/presence.cpp
-        src/intent.cpp
-        src/decision.cpp
-        src/intent_route.cpp
-        src/embed_route.cpp
-        src/embed_onnx_stub.cpp
-        src/logger.cpp
-        src/context_compaction.cpp
-        src/model_context.cpp
-        src/model_catalog.cpp
-        src/message_codec.cpp
-        src/atomic_file.cpp
-        src/tui/stream_filter.cpp
-        src/tui/block_parser.cpp
-        src/ssrf_guard.cpp
-        src/workspace_map.cpp
-        src/workspace_root.cpp
-    )
-    target_include_directories(unit_tool_budget PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_tool_budget PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-        Threads::Threads
-    )
-    add_test(NAME unit_tool_budget COMMAND unit_tool_budget)
-
-    # Always-on presence: signal parser, watch globs, injection framing.
-    # Tiny target — run_presence_review is linked but not exercised here.
-    add_executable(unit_presence
-        tests/test_presence.cpp
-        src/presence.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-    )
-    target_include_directories(unit_presence PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_presence PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-    )
-    add_test(NAME unit_presence COMMAND unit_presence)
 
     # Pre-dispatch intent classifier: cue matcher, LLM signal parser,
     # fail-open, apply_routing.  Tiny target — no provider client.
@@ -2202,12 +2025,6 @@ if(INDEX_BUILD_TESTS)
         src/api/in_flight.cpp
         src/api/request_id.cpp
         src/api/sse_stream.cpp
-        src/agent.cpp
-        src/orchestrator.cpp
-        src/constitution.cpp
-        src/advisor.cpp
-        src/advisor_gate.cpp
-        src/presence.cpp
         src/context_compaction.cpp
         src/model_catalog.cpp
         src/model_context.cpp
