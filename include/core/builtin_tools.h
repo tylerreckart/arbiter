@@ -24,11 +24,12 @@ struct BuiltinToolsConfig {
 };
 
 // Register the standard v2 native JSON tools onto `registry`:
-//   read_file, write_file, list_files,
+//   read_file, edit_file, list_files, glob, grep (when allow_fs_read),
+//   write_file (when allow_fs_read || write_interceptor),
 //   exec (when allow_host_exec || exec_invoker),
 //   fetch_url (when allow_fetch),
 //   web_search (when search_invoker),
-//   mcp_call (when mcp_invoker).
+//   mcp_call, browse (when mcp_invoker).
 void register_builtin_tools(ToolRegistry& registry,
                             const BuiltinToolsConfig& cfg = {});
 

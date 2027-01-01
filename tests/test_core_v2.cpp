@@ -710,4 +710,249 @@ TEST_CASE("run_oneshot_v2 loads v2 profiles, skips legacy v1 files, and runs nat
     CHECK(fs::exists(ws.path / "cli_out.txt"));
 }
 
+TEST_CASE("builtin edit_file handles unique, replace_all, safety, confirm, and interceptor") {
+    TempWorkspace ws;
+    {
+        std::ofstream out(ws.path / "code.cpp");
+        out << "int alpha = 1;\nint beta = 2;\nint alpha_copy = alpha;\n";
+    }
+    fs::create_symlink(ws.path / "code.cpp", ws.path / "link.cpp");
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+    ctx.workspace_root = ws.str();
+
+    // Missing substring fails.
+    auto miss = reg.invoke(
+        ToolCall{"1", "edit_file",
+                 R"({"path":"code.cpp","old_string":"gamma","new_string":"delta"})"},
+        {"*"}, ctx);
+    CHECK_FALSE(miss.ok);
+    CHECK(miss.output.find("did not find") != std::string::npos);
+
+    // Ambiguous match fails when replace_all is false.
+    auto ambig = reg.invoke(
+        ToolCall{"2", "edit_file",
+                 R"({"path":"code.cpp","old_string":"alpha","new_string":"omega"})"},
+        {"*"}, ctx);
+    CHECK_FALSE(ambig.ok);
+    CHECK(ambig.output.find("replace_all") != std::string::npos);
+
+    // Unique match succeeds.
+    auto uniq = reg.invoke(
+        ToolCall{"3", "edit_file",
+                 R"({"path":"code.cpp","old_string":"int beta = 2;","new_string":"int beta = 42;"})"},
+        {"*"}, ctx);
+    REQUIRE(uniq.ok);
+    {
+        std::ifstream in(ws.path / "code.cpp");
+        std::string body((std::istreambuf_iterator<char>(in)), {});
+        CHECK(body.find("int beta = 42;") != std::string::npos);
+        CHECK(body.find("int beta = 2;") == std::string::npos);
+    }
+
+    // replace_all=true updates every occurrence.
+    auto all = reg.invoke(
+        ToolCall{"4", "edit_file",
+                 R"({"path":"code.cpp","old_string":"alpha","new_string":"omega","replace_all":true})"},
+        {"*"}, ctx);
+    REQUIRE(all.ok);
+    {
+        std::ifstream in(ws.path / "code.cpp");
+        std::string body((std::istreambuf_iterator<char>(in)), {});
+        CHECK(body.find("alpha") == std::string::npos);
+        CHECK(body.find("omega_copy = omega;") != std::string::npos);
+    }
+
+    // Symlink and traversal are rejected.
+    auto sym = reg.invoke(
+        ToolCall{"5", "edit_file",
+                 R"({"path":"link.cpp","old_string":"omega","new_string":"z","replace_all":true})"},
+        {"*"}, ctx);
+    CHECK_FALSE(sym.ok);
+    CHECK(sym.output.find("symlink") != std::string::npos);
+
+    auto esc = reg.invoke(
+        ToolCall{"6", "edit_file",
+                 R"({"path":"../outside.cpp","old_string":"a","new_string":"b"})"},
+        {"*"}, ctx);
+    CHECK_FALSE(esc.ok);
+
+    // ConfirmFn decline leaves file untouched.
+    ctx.confirm = [](const ConfirmRequest& req) {
+        CHECK(req.action == "write");
+        CHECK(req.target == "code.cpp");
+        return false;
+    };
+    auto declined = reg.invoke(
+        ToolCall{"7", "edit_file",
+                 R"({"path":"code.cpp","old_string":"beta = 42","new_string":"beta = 99"})"},
+        {"*"}, ctx);
+    CHECK_FALSE(declined.ok);
+    CHECK(declined.output.find("declined") != std::string::npos);
+
+    // WriteInterceptor intercepts edited output without touching disk.
+    std::string intercepted_path, intercepted_body;
+    ToolRegistry ireg;
+    BuiltinToolsConfig icfg;
+    icfg.allow_fetch = false;
+    icfg.allow_host_exec = false;
+    icfg.write_interceptor = [&](const std::string& p, const std::string& body) {
+        intercepted_path = p;
+        intercepted_body = body;
+        return "OK: intercepted " + p;
+    };
+    register_builtin_tools(ireg, icfg);
+    ctx.confirm = nullptr;
+    auto ires = ireg.invoke(
+        ToolCall{"8", "edit_file",
+                 R"({"path":"code.cpp","old_string":"beta = 42","new_string":"beta = 77"})"},
+        {"*"}, ctx);
+    REQUIRE(ires.ok);
+    CHECK(intercepted_path == "code.cpp");
+    CHECK(intercepted_body.find("beta = 77") != std::string::npos);
+}
+
+TEST_CASE("builtin glob and grep tools support patterns, filters, binary skip, and workspace confinement") {
+    TempWorkspace ws;
+    fs::create_directories(ws.path / "src/core");
+    fs::create_directories(ws.path / "include");
+    fs::create_directories(ws.path / "build");
+    {
+        std::ofstream(ws.path / "src/core/runtime.cpp")
+            << "int fn_123() { return 1; }\n// Hello World\n";
+        std::ofstream(ws.path / "include/runtime.h")
+            << "int fn_123();\n// hello world\n";
+        std::ofstream(ws.path / "README.md")
+            << "Literal [brackets] and fn_999\n";
+        std::ofstream(ws.path / "build/ignored.cpp")
+            << "int fn_123() { /* ignored build dir */ }\n";
+        std::ofstream bin(ws.path / "src/blob.bin", std::ios::binary);
+        bin.write("fn_123\0binary_payload", 21);
+    }
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+    ctx.workspace_root = ws.str();
+
+    // glob: basename match skips build/
+    auto g1 = reg.invoke(ToolCall{"1", "glob", R"({"pattern":"*.cpp"})"}, {"*"}, ctx);
+    REQUIRE(g1.ok);
+    CHECK(g1.output == "src/core/runtime.cpp");
+
+    // glob: brace expansion + recursive path
+    auto g2 = reg.invoke(ToolCall{"2", "glob", R"({"pattern":"**/*.{h,cpp}"})"}, {"*"}, ctx);
+    REQUIRE(g2.ok);
+    CHECK(g2.output.find("include/runtime.h") != std::string::npos);
+    CHECK(g2.output.find("src/core/runtime.cpp") != std::string::npos);
+    CHECK(g2.output.find("ignored.cpp") == std::string::npos);
+
+    // glob: traversal blocked
+    auto g_esc = reg.invoke(ToolCall{"3", "glob", R"({"pattern":"*","path":".."})"}, {"*"}, ctx);
+    CHECK_FALSE(g_esc.ok);
+
+    // grep: regex match skips binary and ignored dirs
+    auto r1 = reg.invoke(ToolCall{"4", "grep", R"({"pattern":"fn_[0-9]+"})"}, {"*"}, ctx);
+    REQUIRE(r1.ok);
+    CHECK(r1.output.find("src/core/runtime.cpp:1:") != std::string::npos);
+    CHECK(r1.output.find("include/runtime.h:1:") != std::string::npos);
+    CHECK(r1.output.find("README.md:1:") != std::string::npos);
+    CHECK(r1.output.find("blob.bin") == std::string::npos);
+    CHECK(r1.output.find("ignored.cpp") == std::string::npos);
+
+    // grep: glob filter restricts to *.h
+    auto r2 = reg.invoke(
+        ToolCall{"5", "grep", R"({"pattern":"fn_123","glob":"*.h"})"}, {"*"}, ctx);
+    REQUIRE(r2.ok);
+    CHECK(r2.output.find("include/runtime.h:1:") != std::string::npos);
+    CHECK(r2.output.find("runtime.cpp") == std::string::npos);
+
+    // grep: fixed_strings + case_insensitive
+    auto r3 = reg.invoke(
+        ToolCall{"6", "grep", R"({"pattern":"[BRACKETS]","fixed_strings":true,"case_insensitive":true})"},
+        {"*"}, ctx);
+    REQUIRE(r3.ok);
+    CHECK(r3.output.find("README.md:1:") != std::string::npos);
+
+    // grep: invalid regex surfaces clean ERR
+    auto r_bad = reg.invoke(ToolCall{"7", "grep", R"({"pattern":"[unclosed"})"}, {"*"}, ctx);
+    CHECK_FALSE(r_bad.ok);
+    CHECK(r_bad.output.find("ERR: invalid regex") != std::string::npos);
+
+    // grep: honors ToolContext::cancel
+    std::atomic<bool> cancel{true};
+    ctx.cancel = &cancel;
+    auto r_cancel = reg.invoke(ToolCall{"8", "grep", R"({"pattern":"fn_123"})"}, {"*"}, ctx);
+    CHECK_FALSE(r_cancel.ok);
+    CHECK(r_cancel.output.find("cancelled") != std::string::npos);
+}
+
+TEST_CASE("builtin browse tool composes Playwright MCP navigate+snapshot and enforces SSRF") {
+    std::vector<std::pair<std::string, std::string>> calls;
+    bool fail_nav = false;
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fs_read = false;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    cfg.mcp_invoker = [&](const std::string& kind, const std::string& args) {
+        calls.push_back({kind, args});
+        if (args.find("browser_navigate") != std::string::npos) {
+            if (fail_nav) return std::string("ERR: timeout navigating");
+            return std::string("Navigated");
+        }
+        if (args.find("browser_snapshot") != std::string::npos) {
+            return std::string("- heading: Example Domain\n");
+        }
+        return std::string("ERR: unexpected");
+    };
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+
+    // Non-HTTP and SSRF targets blocked without invoking MCP.
+    auto bad_scheme = reg.invoke(
+        ToolCall{"1", "browse", R"({"url":"file:///etc/passwd"})"}, {"*"}, ctx);
+    CHECK_FALSE(bad_scheme.ok);
+    auto ssrf_loopback = reg.invoke(
+        ToolCall{"2", "browse", R"({"url":"http://127.0.0.1:8080/admin"})"}, {"*"}, ctx);
+    CHECK_FALSE(ssrf_loopback.ok);
+    CHECK(ssrf_loopback.output.find("SSRF") != std::string::npos);
+    auto ssrf_meta = reg.invoke(
+        ToolCall{"3", "browse", R"({"url":"http://metadata.google.internal/"})"}, {"*"}, ctx);
+    CHECK_FALSE(ssrf_meta.ok);
+    CHECK(calls.empty());
+
+    // Happy path navigates with properly JSON-escaped URL then snapshots.
+    auto ok = reg.invoke(
+        ToolCall{"4", "browse", R"({"url":"https://example.com/a?q=\"hi\"\\x"})"}, {"*"}, ctx);
+    REQUIRE(ok.ok);
+    CHECK(ok.output.find("Example Domain") != std::string::npos);
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[0].first == "call");
+    CHECK(calls[0].second.find("playwright browser_navigate ") == 0);
+    CHECK(calls[0].second.find(R"(\"hi\")") != std::string::npos);
+    CHECK(calls[1].second == "playwright browser_snapshot");
+
+    // Navigate failure short-circuits before snapshot.
+    calls.clear();
+    fail_nav = true;
+    auto err = reg.invoke(
+        ToolCall{"5", "browse", R"({"url":"https://example.com/"})"}, {"*"}, ctx);
+    CHECK_FALSE(err.ok);
+    CHECK(err.output.find("ERR: timeout") != std::string::npos);
+    CHECK(calls.size() == 1);
+}
+
 

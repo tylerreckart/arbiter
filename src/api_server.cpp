@@ -641,7 +641,7 @@ core::AgentSpec builtin_jit_router_agent_spec() {
     spec.description = "Intent-routed JIT orchestrator";
     spec.model = core::default_v2_model();
     spec.instructions = "Synthesizes and dispatches minimal native-tool agents per intent.";
-    spec.tools = {"read_file", "write_file", "list_files", "fetch_url"};
+    spec.tools = {"read_file", "write_file", "edit_file", "list_files", "glob", "grep", "fetch_url"};
     return spec;
 }
 

@@ -429,7 +429,7 @@ void ReplSession::handle_line(Pane& pane, const std::string& line,
                     spec.id = id;
                     spec.description = "Custom v2 agent";
                     spec.model = core::default_v2_model();
-                    spec.tools = {"read_file", "write_file", "list_files", "workspace_map", "fetch_url"};
+                    spec.tools = {"read_file", "write_file", "edit_file", "list_files", "glob", "grep", "workspace_map", "fetch_url"};
                     orch.create_agent(id, std::move(spec), dir + "/agents");
                     push_status("Created: " + id + " (v2 AgentSpec)\n"
                                       "Edit ~/.arbiter/agents/" + id + ".json to customize");
