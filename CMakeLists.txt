@@ -207,6 +207,12 @@ set(ARBITER_SOURCES
     src/embed_route.cpp
     ${ARBITER_EMBED_ONNX_SOURCE}
     src/reconcile.cpp
+    src/core/agent_spec.cpp
+    src/core/tool_registry.cpp
+    src/core/builtin_tools.cpp
+    src/core/jit_synthesizer.cpp
+    src/core/runtime.cpp
+    src/core/cli_runner.cpp
     src/advisor_gate.cpp
     src/advisor.cpp
     src/presence.cpp
@@ -508,6 +514,7 @@ add_library(arbiter_core STATIC
     src/core/builtin_tools.cpp
     src/core/jit_synthesizer.cpp
     src/core/runtime.cpp
+    src/core/cli_runner.cpp
     src/api_client.cpp
     src/circuit_breaker.cpp
     src/metrics.cpp

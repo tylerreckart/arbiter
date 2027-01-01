@@ -1,6 +1,7 @@
 // arbiter/src/cli.cpp — see cli.h
 
 #include "cli.h"
+#include "core/cli_runner.h"
 #include "cli_helpers.h"
 #include "api_server.h"
 #include "constitution.h"
@@ -445,36 +446,56 @@ Tenant ensure_primary_tenant(TenantStore& store) {
         "arbiter --enable-tenant <id|name>");
 }
 
-void cmd_oneshot(const std::string& agent_id, const std::string& msg) {
-    std::string dir = get_config_dir();
-    auto api_keys = get_api_keys();
+void cmd_oneshot(const std::string& agent_id, const std::string& msg,
+                 const std::string& model_override,
+                 bool allow_host_exec,
+                 const std::string& workspace_root) {
+    const std::string dir = get_config_dir();
+    ApiClient client(get_api_keys());
 
-    Orchestrator orch(std::move(api_keys));
-    orch.load_agents(dir + "/agents");
+    const char* env_exec = std::getenv("ARBITER_ALLOW_HOST_EXEC");
+    const bool exec_from_env = env_exec && env_exec[0] != '\0' && env_exec[0] != '0';
+    const char* env_verbose = std::getenv("ARBITER_VERBOSE");
+    const bool verbose = env_verbose && env_verbose[0] != '\0' && env_verbose[0] != '0';
 
-    // Same tool wiring as the TUI — without it, /search /mcp /browse
-    // degrade to "unavailable" mid-turn even when keys/registry exist.
-    TenantStore tenants;
-    tenants.open(dir + "/tenants.db");
-    Tenant primary;
-    try {
-        primary = ensure_primary_tenant(tenants);
-    } catch (const std::exception& e) {
-        std::cerr << "ERR: " << e.what() << "\n";
-        std::exit(1);
-    }
-    ApiServerOptions api_opts = make_cli_api_options(dir, get_api_keys(),
-                                                     /*exec_allowed=*/false);
-    wire_orchestrator_tools(orch, api_opts, tenants, primary.id,
-                            /*conversation_id=*/0);
-    // Host one-shot CLI writes the process cwd (API capture interceptor off).
-    orch.set_write_interceptor(nullptr);
+    core::OneshotOptions opts;
+    opts.agent_id = agent_id;
+    opts.message = msg;
+    opts.model = model_override;
+    opts.agents_dir = dir + "/agents";
+    opts.workspace_root = workspace_root;
+    opts.allow_host_exec = allow_host_exec || exec_from_env;
+    opts.stream = true;
 
-    auto resp = orch.send(agent_id, msg);
-    if (resp.ok) {
-        std::cout << resp.content << "\n";
+    bool streamed_any = false;
+    auto on_delta = [&](const std::string& chunk) {
+        if (!chunk.empty()) {
+            streamed_any = true;
+            std::cout << chunk << std::flush;
+        }
+    };
+    auto on_event = [&](const core::RuntimeEvent& ev) {
+        if (!verbose) return;
+        if (ev.kind == core::RuntimeEvent::Kind::IntentRouted) {
+            std::cerr << "[intent] kind=" << ev.intent.kind
+                      << " target=" << ev.intent.target_agent
+                      << " source=" << ev.intent.source << "\n";
+        } else if (ev.kind == core::RuntimeEvent::Kind::ToolStart) {
+            std::cerr << "[tool] " << ev.tool_name << " " << ev.tool_args << "\n";
+        } else if (ev.kind == core::RuntimeEvent::Kind::ToolEnd) {
+            std::cerr << "[tool] " << ev.tool_name << (ev.ok ? " ok\n" : " failed\n");
+        }
+    };
+
+    auto res = core::run_oneshot_v2(client, opts, on_delta, on_event);
+    if (res.ok) {
+        if (!streamed_any) {
+            std::cout << res.content;
+        }
+        std::cout << "\n";
     } else {
-        std::cerr << "ERR: " << resp.error << "\n";
+        if (streamed_any) std::cout << "\n";
+        std::cerr << "ERR: " << res.error << "\n";
         std::exit(1);
     }
 }
