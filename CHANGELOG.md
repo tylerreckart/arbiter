@@ -8,6 +8,9 @@ A patch release does not change it. A minor release may add to it.
 
 ## [Unreleased]
 
+## [1.0.1] — 2027-01-01
+
+
 ## [1.0.0] — 2026-10-15
 
 ### Added
