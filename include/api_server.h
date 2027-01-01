@@ -168,32 +168,14 @@ struct ApiServerOptions {
     bool log_verbose = false;
 
     // Path to the MCP server registry JSON.  Empty ⇒ no MCP servers
-    // configured (the /mcp slash command returns ERR with a clear
-    // message).  See docs/api/concepts/mcp.md for the schema.
+    // configured.
     std::string mcp_servers_path;
 
-    // Path to the A2A remote-agent registry JSON.  Empty (or missing
-    // file) ⇒ no remote agents configured; /a2a returns ERR with a
-    // clear message.  Schema: { "agents": { "<name>": { "url": "...",
-    // "auth": { "type": "bearer", "token_env": "..." } } } }.  See
-    // docs/cli/a2a-agents.md.
-    std::string a2a_agents_path;
-
     // Web-search provider config.  When `search_api_key` is non-empty
-    // and the provider is recognized, /search <query> [top=N] dispatches
-    // an HTTPS call against the provider's API.  Empty key ⇒ /search
-    // returns a clean ERR.  Default provider is "brave"; the only one
-    // implemented in v1, with Tavily/Exa slots reserved.
+    // and the provider is recognized, web_search dispatches an HTTPS call
+    // against the provider's API.  Default provider is "brave".
     std::string search_provider = "brave";
     std::string search_api_key;
-
-    // Public-facing base URL the server is reachable at (e.g.
-    // "https://arbiter.example.com").  Used to populate `url` fields in
-    // A2A agent cards so remote clients dial the right endpoint.  Empty ⇒
-    // derive per-request from the inbound Host header with scheme http://;
-    // operators terminating TLS in front of arbiter should set this
-    // explicitly so cards advertise the public https:// origin.
-    std::string public_base_url;
 
     // Optional test seam propagated into per-request v2 ApiClients.
     // Production leaves this empty.

@@ -3,6 +3,7 @@
 #include "cli.h"
 #include "cli_helpers.h"
 #include "core/session_runtime.h"
+#include "core/domain_tools.h"
 #include "commands.h"
 #include "markdown.h"
 #include "stream_renderer.h"
@@ -165,7 +166,7 @@ std::unique_ptr<Pane> ReplSession::make_pane() {
                                   "/kill","/suspend","/resume","/inject",
                                   "/fetch","/attach","/mem","/search","/browse",
                                   "/todo","/schedule","/exec","/diff","/write",
-                                  "/read","/list","/map","/mcp","/a2a","/lesson",
+                                  "/read","/list","/map","/mcp","/lesson",
                                   "/plan","/theme","/verbose","/accept-edits","/prompts",
                                   "/chat","/quit","/help"});
                 }
@@ -194,7 +195,6 @@ std::unique_ptr<Pane> ReplSession::make_pane() {
                 if (cmd == "schedule") return match({"list","cancel","pause","resume"});
                 if (cmd == "chat") return match({"list", "new", "switch", "search", "title", "delete", "purge"});
                 if (cmd == "mcp") return match({"tools","call"});
-                if (cmd == "a2a") return match({"list","call"});
                 if (cmd == "theme") return match(arbiter::tui_list_available_themes(dir));
                 return {};
             });
@@ -353,6 +353,46 @@ core::SessionTurnOptions ReplSession::build_pane_turn_options(
     bcfg.mcp_invoker = make_mcp_invoker(api_opts, [](const std::string& m) {
         std::fprintf(stderr, "[tui-mcp] %s\n", m.c_str());
     });
+
+    int64_t conv_db_id = 0;
+    if (!pane.conversation_id.empty()) {
+        try { conv_db_id = std::stoll(pane.conversation_id); } catch (...) { conv_db_id = 0; }
+    }
+    const int64_t tid = conversation_store.tenant_id();
+    topts.register_extra_tools = [this, tid, conv_db_id](core::ToolRegistry& reg) {
+        core::DomainToolsConfig dcfg;
+        dcfg.tenants = &conversation_store.tenant_store();
+        dcfg.tenant_id = tid;
+        dcfg.conversation_id = conv_db_id;
+        dcfg.on_todos_changed = [this, tid, conv_db_id]() {
+            if (tid <= 0) return;
+            TenantStore::TodoFilter f;
+            f.conversation_id = conv_db_id;
+            f.limit = 32;
+            std::vector<SidebarTodoEntry> items;
+            for (const auto& t : conversation_store.tenant_store().list_todos(tid, f)) {
+                if (t.status == "canceled") continue;
+                items.push_back(SidebarTodoEntry{
+                    static_cast<int>(t.id), t.subject, t.status});
+            }
+            sidebar.set_todos(std::move(items));
+            if (pump_notify) pump_notify();
+        };
+        dcfg.on_schedules_changed = [this, tid]() {
+            if (tid <= 0) return;
+            std::vector<SidebarScheduleEntry> items;
+            for (const auto& s : conversation_store.tenant_store().list_scheduled_tasks(tid, "", 16)) {
+                if (s.status != "active" && s.status != "paused" && s.status != "running") {
+                    continue;
+                }
+                items.push_back(SidebarScheduleEntry{
+                    s.id, s.schedule_phrase, s.status});
+            }
+            sidebar.set_schedules(std::move(items));
+            if (pump_notify) pump_notify();
+        };
+        core::register_domain_tools(reg, dcfg);
+    };
 
     if (renderer) {
         topts.on_text_delta = [renderer](const std::string& delta) {

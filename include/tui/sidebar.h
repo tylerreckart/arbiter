@@ -109,6 +109,8 @@ public:
     void set_active_tool_calls(int count);
     void set_focus_context(const std::string& agent,
                            const std::string& model);
+    void set_todos(std::vector<SidebarTodoEntry> todos);
+    void set_schedules(std::vector<SidebarScheduleEntry> schedules);
     void set_loops(std::vector<SidebarLoopEntry> loops);
     void set_remote_info(std::string host, std::string tenant = {});
 

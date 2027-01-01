@@ -11,6 +11,10 @@
     "web_search",
     "fetch_url",
     "mcp_call",
+    "memory",
+    "todo",
+    "schedule",
+    "artifact",
     "spawn_agent",
     "spawn_parallel"
   ],

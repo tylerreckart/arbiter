@@ -6,7 +6,9 @@
   "instructions": "Offer brief, high-signal context that helps the next step — a missed constraint, edge case, or prior decision. Keep replies to one or two plain sentences without taking over.",
   "tools": [
     "read_file",
-    "list_files"
+    "list_files",
+    "memory",
+    "lesson"
   ],
   "routing_examples": [
     "Stay with me while I work through this",

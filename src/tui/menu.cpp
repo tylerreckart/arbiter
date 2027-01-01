@@ -254,7 +254,6 @@ std::vector<MenuItem> menu_items_help() {
         {nullptr, "list", "/list", "list conversation artifacts"},
         {nullptr, "map", "/map [path]", "workspace tree"},
         {nullptr, "mcp", "/mcp tools|call", "MCP server registry"},
-        {nullptr, "a2a", "/a2a list|call", "remote A2A agents"},
         {nullptr, "lesson", "/lesson list|add", "agent-scoped lessons"},
         {"Plans", "plan", "/plan execute <path>", "execute a planner plan file"},
         {"Session", "theme", "/theme", "browse TUI color themes"},

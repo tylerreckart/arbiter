@@ -44,6 +44,11 @@ AgentSpec SessionRuntime::make_default_index_spec() {
         "web_search",
         "fetch_url",
         "mcp_call",
+        "memory",
+        "todo",
+        "schedule",
+        "lesson",
+        "artifact",
         "spawn_agent",
         "spawn_parallel",
         "spawn_pane",
@@ -402,6 +407,9 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
         bcfg.confirm = opts.confirm;
     }
     register_builtin_tools(registry, bcfg);
+    if (opts.register_extra_tools) {
+        opts.register_extra_tools(registry);
+    }
 
     if (spawner) {
         registry.register_tool(

@@ -33,6 +33,7 @@ struct OneshotOptions {
     SearchInvoker search_invoker;
     MCPInvoker    mcp_invoker;
     ConfirmFn     confirm;
+    std::function<void(ToolRegistry&)> register_extra_tools;
 };
 
 // Execute a single CLI --send turn through CoreRuntime (native JSON tools,

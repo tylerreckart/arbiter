@@ -12,7 +12,9 @@
     "exec",
     "web_search",
     "fetch_url",
-    "mcp_call"
+    "mcp_call",
+    "memory",
+    "lesson"
   ],
   "routing_examples": [
     "Review this diff for correctness bugs",

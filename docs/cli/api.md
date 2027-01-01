@@ -20,8 +20,7 @@ arbiter --api [--port N] [--bind ADDR] [--verbose] [--allow-host-exec]
 3. Resolves the admin token used to authorise tenant-management endpoints (`/v1/admin/*`). See `~/.arbiter/admin_token` — created on first `--api` launch if missing.
 4. Loads agent constitutions from `~/.arbiter/agents/*.json`.
 5. Loads the optional MCP registry from `~/.arbiter/mcp_servers.json`. See [`docs/concepts/mcp.md`](../concepts/mcp.md).
-6. Loads the optional A2A remote-agent registry from `~/.arbiter/a2a_agents.json`. See [a2a-agents.md](a2a-agents.md).
-7. Reads optional web-search provider config from `ARBITER_SEARCH_PROVIDER` / `ARBITER_SEARCH_API_KEY` (or `BRAVE_SEARCH_API_KEY` as a convenience fallback).
+6. Reads optional web-search provider config from `ARBITER_SEARCH_PROVIDER` / `ARBITER_SEARCH_API_KEY` (or `BRAVE_SEARCH_API_KEY` as a convenience fallback).
 8. Reads optional sandbox config from `ARBITER_SANDBOX_IMAGE` (and the rest of the `ARBITER_SANDBOX_*` set). When configured and usable, a per-tenant Docker sandbox is built so `/exec` runs inside a `/workspace` volume shared with `/write` and `/read`. See [`docs/concepts/sandbox.md`](../concepts/sandbox.md). When the sandbox isn't wired or fails its usability check, `/exec` stays disabled — the safe default for an exposed API server.
 10. Clears the terminal (ANSI `\033[2J\033[3J\033[H`) and prints the banner + endpoint summary at row 1, so the bind address and admin-token lines anchor at the top of a clean screen instead of chasing prior shell history.
 11. Binds the listen socket and starts accepting requests.
@@ -45,7 +44,6 @@ The HTTP surface is documented in detail in [`docs/api/`](../api/index.md). Quic
 - **`POST /v1/conversations`**, **`/messages`** — long-running conversations with persisted history.
 - **`/v1/memory/*`** — structured memory graph (typed nodes, relations, FTS search).
 - **`/v1/artifacts/*`** — files agents wrote.
-- **`/v1/a2a/agents/:id`** — Agent2Agent (A2A) protocol surface: per-agent cards plus JSON-RPC dispatch (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`). See [`docs/concepts/a2a.md`](../concepts/a2a.md).
 - **`/v1/admin/tenants/*`** — tenant lifecycle (admin-token gated).
 
 ## Tenant identity

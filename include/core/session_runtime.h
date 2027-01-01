@@ -35,6 +35,7 @@ struct SessionTurnOptions {
     StreamCallback               on_text_delta;
     EventCallback                on_event;
     std::function<void()>        on_checkpoint; // invoked after mid-turn tool steps are committed
+    std::function<void(ToolRegistry&)> register_extra_tools; // optional domain tools hook
 };
 
 class SessionRuntime {

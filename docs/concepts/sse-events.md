@@ -53,13 +53,8 @@ The `kind` field disambiguates which advisor interaction fired:
 - For an advisor halt, the order on a given `stream_id` is: `advisor` (`kind: gate_halt`) → `escalation` → `stream_end` (`ok: false`).
 - Between streams: events interleave by wall-clock. A `text` event from `stream_id: 2` may arrive between two `text` events from `stream_id: 1` if both agents are running in parallel.
 
-## A2A streaming uses a different event shape
-
-Spec-compatible A2A clients hit [`POST /v1/a2a/agents/:id`](../api/a2a/dispatch.md) and receive [Agent2Agent v1.0](a2a.md) `TaskStatusUpdateEvent` / `TaskArtifactUpdateEvent` frames inside JSON-RPC envelopes — not the arbiter-native events documented above. The two surfaces share the same orchestrator under the hood; the A2A handler translates internal events into spec-compliant frames at the wire boundary. See [A2A protocol → streaming event mapping](a2a.md#streaming-event-mapping) for the table.
-
 ## See also
 
-- [A2A protocol](a2a.md) — the Agent2Agent counterpart to this catalog.
 - [Fleet streaming](fleet-streaming.md)
 - [TUI fleet dashboard](../tui/fleet.md)
 - [Advisor](advisor.md) — gate signal grammar, modes, redirect budget.

@@ -401,6 +401,20 @@ void SidebarState::set_focus_context(const std::string& agent,
     focus_model_ = model;
 }
 
+void SidebarState::set_todos(std::vector<SidebarTodoEntry> todos) {
+    std::lock_guard<std::mutex> lk(mu_);
+    trim_todos(todos, kMaxRecent);
+    todos_ = std::move(todos);
+}
+
+void SidebarState::set_schedules(std::vector<SidebarScheduleEntry> schedules) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (static_cast<int>(schedules.size()) > kMaxRecent) {
+        schedules.resize(static_cast<size_t>(kMaxRecent));
+    }
+    schedules_ = std::move(schedules);
+}
+
 void SidebarState::set_loops(std::vector<SidebarLoopEntry> loops) {
     std::lock_guard<std::mutex> lk(mu_);
     loops_ = std::move(loops);

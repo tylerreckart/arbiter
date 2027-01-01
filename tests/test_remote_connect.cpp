@@ -2,7 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
-#include "a2a/sse_reader.h"
+#include "remote/sse_reader.h"
 #include "remote/connect_config.h"
 #include "remote/sse_turn.h"
 #include "render_policy.h"
@@ -268,7 +268,7 @@ TEST_CASE("SseReader pipes into RemoteSseTurnConsumer") {
     OutputQueue queue;
     StreamRenderer renderer(kMasterStream, queue);
     RemoteSseTurnConsumer consumer(renderer, queue);
-    a2a::SseReader reader([&](const std::string& name, const std::string& data) {
+    remote::SseReader reader([&](const std::string& name, const std::string& data) {
         consumer.on_event(name, data);
     });
 

@@ -113,4 +113,4 @@ Full reference: [`cli/environment.md`](../cli/environment.md).
 
 - **Author your own agent.** Drop a JSON into `~/.arbiter/agents/<id>.json`. Schema: [`api/agents/create.md`](../api/agents/create.md). Concepts: [Writ](../concepts/writ.md), [Advisor](../concepts/advisor.md).
 - **Read the design philosophy.** [`philosophy.md`](../philosophy.md).
-- **Wire up integrations.** `arbiter --setup-tools` for search / browse / MCP, or edit the files by hand — [MCP servers](../concepts/mcp.md), [A2A](../concepts/a2a.md).
+- **Wire up integrations.** `arbiter --setup-tools` for search / browse / MCP, or edit the files by hand — [MCP servers](../concepts/mcp.md).

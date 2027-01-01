@@ -1,11 +1,8 @@
-// tests/test_a2a_http.cpp — Unary A2A HTTP body cap (#317's SSE caps
-// did not cover rpc_call / http_get).  A loopback server streams past
-// kHttpMaxBodyBytes; the client must abort and surface a size-limit
-// error instead of buffering the whole payload.
+// tests/test_http_transport.cpp — Unary HTTP body cap for remote::http_get / rpc_call.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
-#include "a2a/http.h"
+#include "remote/http.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -19,9 +16,9 @@
 #include <thread>
 
 using namespace std::chrono_literals;
-using arbiter::a2a::http_get;
-using arbiter::a2a::rpc_call;
-using arbiter::a2a::kHttpMaxBodyBytes;
+using arbiter::remote::http_get;
+using arbiter::remote::rpc_call;
+using arbiter::remote::kHttpMaxBodyBytes;
 
 namespace {
 
@@ -30,13 +27,8 @@ struct LoopbackServer {
     int         port      = 0;
     std::thread acceptor;
 
-    // When true, send Content-Length larger than the cap and a tiny body
-    // so CURLOPT_MAXFILESIZE_LARGE can refuse before the write callback.
     bool        advertise_oversize_length = false;
-    // When true, omit Content-Length and stream just past the cap so the
-    // write callback is the one that trips.
     bool        stream_oversize_body      = false;
-
     std::atomic<bool> client_gone{false};
 
     void start() {

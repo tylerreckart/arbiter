@@ -3,8 +3,8 @@
 // `--connect` mode.  Trusted operator URL — SSRF guard is off so LAN /
 // loopback home servers work.  Never logs or persists the bearer token.
 
-#include "a2a/http.h"
-#include "a2a/sse_reader.h"
+#include "remote/http.h"
+#include "remote/sse_reader.h"
 #include "json.h"
 #include "remote/connect_config.h"
 #include "repl/conversation_store.h"
@@ -20,9 +20,9 @@ namespace arbiter {
 
 // Unary DELETE/PATCH body cap.  Matches kSseMaxEventBytes and the inbound
 // HTTP API so a --connect peer that omits Content-Length cannot grow the
-// TUI heap without bound.  GET/POST already go through a2a::http_get /
+// TUI heap without bound.  GET/POST already go through remote::http_get /
 // rpc_call; these two verbs still use a one-shot curl handle.
-inline constexpr size_t kRemoteHttpMaxBodyBytes = a2a::kSseMaxEventBytes;
+inline constexpr size_t kRemoteHttpMaxBodyBytes = remote::kSseMaxEventBytes;
 
 struct RemoteAgentInfo {
     std::string id;
@@ -58,7 +58,7 @@ public:
     [[nodiscard]] const RemoteConnectConfig& config() const { return cfg_; }
 
     // GET /v1/health — fail-fast reachability.
-    [[nodiscard]] a2a::HttpResponse health(long timeout_secs = 10) const;
+    [[nodiscard]] remote::HttpResponse health(long timeout_secs = 10) const;
 
     // Authenticated probe: GET /v1/conversations (and optionally agents).
     // Fails on transport error, unreachable, or 401/403.
@@ -93,28 +93,28 @@ public:
     // request_received for server-side cancel.
     // When `attachments` is non-empty, `message` is sent as a vision parts
     // array (same shape as POST /v1/orchestrate) instead of a bare string.
-    a2a::HttpResponse post_message_stream(
+    remote::HttpResponse post_message_stream(
         const std::string& conversation_id,
         const std::string& message,
-        a2a::SseReader::EventCallback on_event,
+        remote::SseReader::EventCallback on_event,
         std::atomic<bool>& cancel,
         long timeout_secs = 600) const {
         return post_message_stream(conversation_id, message, {},
                                    std::move(on_event), cancel, timeout_secs);
     }
-    a2a::HttpResponse post_message_stream(
+    remote::HttpResponse post_message_stream(
         const std::string& conversation_id,
         const std::string& message,
         std::vector<PromptAttachment> attachments,
-        a2a::SseReader::EventCallback on_event,
+        remote::SseReader::EventCallback on_event,
         std::atomic<bool>& cancel,
         long timeout_secs = 600) const;
 
     // POST /v1/requests/:id/cancel
-    a2a::HttpResponse cancel_request(const std::string& request_id) const;
+    remote::HttpResponse cancel_request(const std::string& request_id) const;
 
 private:
-    [[nodiscard]] std::vector<a2a::HttpHeader> auth_headers() const;
+    [[nodiscard]] std::vector<remote::HttpHeader> auth_headers() const;
     [[nodiscard]] std::string url(std::string_view path) const;
     static ConversationEntry conversation_from_json(const JsonValue& v);
 

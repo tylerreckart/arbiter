@@ -2,6 +2,7 @@
 
 #include "cli.h"
 #include "core/cli_runner.h"
+#include "core/domain_tools.h"
 #include "cli_helpers.h"
 #include "api_server.h"
 #include "logger.h"
@@ -271,9 +272,6 @@ void cmd_api(int port, const std::string& bind, bool verbose,
     // request gets a per-request MCP manager loaded from this file.  See
     // docs/api/concepts/mcp.md for the registry schema.
     opts.mcp_servers_path = dir + "/mcp_servers.json";
-    // A2A registry — same shape as MCP: optional file, per-request
-    // remote-agent manager loaded from it.  See docs/cli/a2a-agents.md.
-    opts.a2a_agents_path  = dir + "/a2a_agents.json";
     // Web search — provider + key from env vars.  Either ARBITER-prefixed
     // (preferred, scoped) or the bare BRAVE_SEARCH_API_KEY (convenience).
     // Without a key, /search returns ERR — agents drop the step and fall
@@ -419,7 +417,6 @@ ApiServerOptions make_cli_api_options(const std::string& config_dir,
         }
     }
     opts.mcp_servers_path = config_dir + "/mcp_servers.json";
-    opts.a2a_agents_path  = config_dir + "/a2a_agents.json";
     if (const char* p = std::getenv("ARBITER_SEARCH_PROVIDER"); p && *p) {
         opts.search_provider = p;
     }
@@ -475,6 +472,37 @@ void cmd_oneshot(const std::string& agent_id, const std::string& msg,
     opts.mcp_invoker = make_mcp_invoker(cli_api_opts, [verbose](const std::string& err) {
         if (verbose) std::cerr << "[mcp] " << err << "\n";
     });
+
+    // Wire native v2 domain tools (memory, todo, schedule, lesson, artifact)
+    // when a local primary tenant is available.
+    std::unique_ptr<TenantStore> oneshot_store;
+    int64_t oneshot_tenant_id = 0;
+    {
+        const std::string db_path = dir + "/tenants.db";
+        std::error_code ec;
+        if (std::filesystem::exists(db_path, ec)) {
+            try {
+                oneshot_store = std::make_unique<TenantStore>();
+                oneshot_store->open(db_path);
+                if (auto primary = resolve_primary_tenant(oneshot_store->list_tenants())) {
+                    oneshot_tenant_id = primary->id;
+                }
+            } catch (const std::exception& e) {
+                if (verbose) std::cerr << "[store] " << e.what() << "\n";
+                oneshot_store.reset();
+            }
+        }
+    }
+    if (oneshot_store && oneshot_tenant_id > 0) {
+        TenantStore* store_ptr = oneshot_store.get();
+        opts.register_extra_tools = [store_ptr, oneshot_tenant_id](
+                                        core::ToolRegistry& reg) {
+            core::DomainToolsConfig dcfg;
+            dcfg.tenants = store_ptr;
+            dcfg.tenant_id = oneshot_tenant_id;
+            core::register_domain_tools(reg, dcfg);
+        };
+    }
 
     bool streamed_any = false;
     auto on_delta = [&](const std::string& chunk) {
