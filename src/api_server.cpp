@@ -92,6 +92,7 @@
 #include <execinfo.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -7486,12 +7487,18 @@ void ApiServer::start() {
 void ApiServer::stop() {
     if (!running_.exchange(false)) return;
     if (scheduler_) scheduler_->stop();
+    // Shut down the listening socket before joining accept_thread_ so
+    // poll/accept wakes promptly on Linux, while deferring close() and the
+    // listen_fd_ = -1 reset until after accept_thread_.join() so there is
+    // neither a data race on listen_fd_ nor an fd-reuse hazard.
     if (listen_fd_ >= 0) {
         ::shutdown(listen_fd_, SHUT_RDWR);
+    }
+    if (accept_thread_.joinable()) accept_thread_.join();
+    if (listen_fd_ >= 0) {
         ::close(listen_fd_);
         listen_fd_ = -1;
     }
-    if (accept_thread_.joinable()) accept_thread_.join();
 
     // Drain in-flight connections.  First, signal every orchestration
     // currently in the InFlightRegistry to cancel — that wakes the
@@ -7570,8 +7577,21 @@ void ApiServer::accept_loop() {
         } catch (...) { /* keep default */ }
     }
 
+    const int lfd = listen_fd_;
     while (running_.load()) {
-        int client = ::accept(listen_fd_, nullptr, nullptr);
+        struct pollfd pfd{};
+        pfd.fd = lfd;
+        pfd.events = POLLIN;
+        const int pr = ::poll(&pfd, 1, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            if (!running_.load()) return;
+            continue;
+        }
+        if (pr == 0) continue;
+        if (!running_.load()) return;
+
+        int client = ::accept(lfd, nullptr, nullptr);
         if (client < 0) {
             if (!running_.load()) return;
             continue;
