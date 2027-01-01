@@ -1618,7 +1618,8 @@ void register_builtin_tools(ToolRegistry& registry,
             },
             [max_bytes = cfg.max_read_bytes](const JsonValue& args, const ToolContext& ctx) {
                 return handle_read_file(args, ctx, max_bytes);
-            });
+            },
+            ToolOptions{true, {}});
     }
 
     if (cfg.allow_fs_read || cfg.write_interceptor) {
@@ -1679,7 +1680,8 @@ void register_builtin_tools(ToolRegistry& registry,
                 if (depth > 0 && depth <= 16) opts.max_depth = depth;
                 const std::string res = cmd_map(ctx.workspace_root, rel, opts);
                 return {!result_is_error(res), res, {}};
-            });
+            },
+            ToolOptions{true, {}});
 
         registry.register_tool(
             ToolDefinition{
@@ -1689,7 +1691,8 @@ void register_builtin_tools(ToolRegistry& registry,
             },
             [](const JsonValue& args, const ToolContext& ctx) {
                 return handle_glob(args, ctx);
-            });
+            },
+            ToolOptions{true, {}});
 
         registry.register_tool(
             ToolDefinition{
@@ -1699,7 +1702,8 @@ void register_builtin_tools(ToolRegistry& registry,
             },
             [](const JsonValue& args, const ToolContext& ctx) {
                 return handle_grep(args, ctx);
-            });
+            },
+            ToolOptions{true, {}});
     }
 
     if (cfg.allow_host_exec || cfg.exec_invoker) {
@@ -1755,7 +1759,8 @@ void register_builtin_tools(ToolRegistry& registry,
                 if (url.empty()) return {false, "ERR: fetch_url requires 'url'", {}};
                 const std::string res = cmd_fetch(url);
                 return {!result_is_error(res), res, {}};
-            });
+            },
+            ToolOptions{true, {}});
     }
 
     if (cfg.search_invoker) {
@@ -1771,7 +1776,8 @@ void register_builtin_tools(ToolRegistry& registry,
                 const int top_n = std::clamp(args.get_int("top_n", 10), 1, 20);
                 const std::string res = search(query, top_n);
                 return {!result_is_error(res), res, {}};
-            });
+            },
+            ToolOptions{true, {}});
     }
 
     if (cfg.mcp_invoker) {

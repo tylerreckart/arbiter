@@ -6666,10 +6666,12 @@ void handle_orchestrate(int fd, const HttpRequest& req,
     }
 
     try {
+        const CompactionConfig mid_turn_ccfg = compaction_config_from_env();
         core::TurnOptions topts;
         topts.stream = true;
         topts.cancel = cancel_token;
         topts.user_parts = std::move(message_parts);
+        topts.compaction_config = &mid_turn_ccfg;
         if (!tenant_workspace_root.empty()) {
             topts.workspace_root = tenant_workspace_root;
         }
@@ -6765,6 +6767,17 @@ void handle_orchestrate(int fd, const HttpRequest& req,
                     m["output"]         = jstr(ev.text);
                     m["result_preview"] = jstr(ev.text);
                     emit("tool_call", p);
+                    break;
+                }
+                case core::RuntimeEvent::Kind::ContextCompacted: {
+                    auto p = jobj();
+                    auto& m = p->as_object_mut();
+                    m["agent"]     = jstr(ev.agent_id);
+                    m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
+                    m["depth"]     = jnum(static_cast<double>(ev.depth));
+                    m["turn"]      = jnum(static_cast<double>(ev.turn));
+                    m["detail"]    = jstr(ev.text);
+                    emit("context_compacted", p);
                     break;
                 }
                 case core::RuntimeEvent::Kind::TurnEnd: {
@@ -7039,10 +7052,12 @@ BlockingTurnResult run_v2_blocking_turn(
     }
     TenantPreflight preflight{TenantGate::create(tenants, tenant), *v2->client};
 
+    const CompactionConfig mid_turn_ccfg = compaction_config_from_env();
     core::TurnOptions topts;
     topts.workspace_root = v2->workspace_root;
     topts.cancel = v2->cancel_token;
     topts.stream = false;
+    topts.compaction_config = &mid_turn_ccfg;
 
     core::TurnResult tr;
     try {

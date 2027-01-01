@@ -1027,7 +1027,12 @@ void register_domain_tools(ToolRegistry& registry,
             },
             [cfg](const JsonValue& args, const ToolContext& ctx) {
                 return handle_memory(args, ctx, cfg);
-            });
+            },
+            ToolOptions{false, [](const JsonValue& args) {
+                const std::string a = args.get_string("action");
+                return a == "search" || a == "list" || a == "get" ||
+                       a == "relations" || a == "scratchpad_read";
+            }});
 
         registry.register_tool(
             ToolDefinition{
@@ -1037,7 +1042,10 @@ void register_domain_tools(ToolRegistry& registry,
             },
             [cfg](const JsonValue& args, const ToolContext& ctx) {
                 return handle_todo(args, ctx, cfg);
-            });
+            },
+            ToolOptions{false, [](const JsonValue& args) {
+                return args.get_string("action") == "list";
+            }});
 
         registry.register_tool(
             ToolDefinition{
@@ -1047,7 +1055,11 @@ void register_domain_tools(ToolRegistry& registry,
             },
             [cfg](const JsonValue& args, const ToolContext& ctx) {
                 return handle_schedule(args, ctx, cfg);
-            });
+            },
+            ToolOptions{false, [](const JsonValue& args) {
+                const std::string a = args.get_string("action");
+                return a == "list" || a == "get";
+            }});
 
         registry.register_tool(
             ToolDefinition{
@@ -1057,7 +1069,11 @@ void register_domain_tools(ToolRegistry& registry,
             },
             [cfg](const JsonValue& args, const ToolContext& ctx) {
                 return handle_lesson(args, ctx, cfg);
-            });
+            },
+            ToolOptions{false, [](const JsonValue& args) {
+                const std::string a = args.get_string("action");
+                return a == "list" || a == "search";
+            }});
 
         registry.register_tool(
             ToolDefinition{
@@ -1067,7 +1083,11 @@ void register_domain_tools(ToolRegistry& registry,
             },
             [cfg](const JsonValue& args, const ToolContext& ctx) {
                 return handle_artifact(args, ctx, cfg);
-            });
+            },
+            ToolOptions{false, [](const JsonValue& args) {
+                const std::string a = args.get_string("action");
+                return a == "get" || a == "list";
+            }});
     }
 }
 

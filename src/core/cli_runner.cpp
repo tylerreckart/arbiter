@@ -95,11 +95,13 @@ TurnResult run_oneshot_v2(ApiClient& client,
 
     const std::string requested = is_auto_agent_id(opts.agent_id) ? std::string{} : opts.agent_id;
 
+    const CompactionConfig ccfg = compaction_config_from_env();
     TurnOptions topts;
     topts.workspace_root = opts.workspace_root;
     topts.stream = opts.stream;
     topts.on_text_delta = std::move(on_delta);
     topts.on_event = std::move(on_event);
+    topts.compaction_config = &ccfg;
 
     return rt.dispatch(opts.message, /*history=*/nullptr, requested, topts);
 }

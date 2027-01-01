@@ -28,34 +28,62 @@ CompactionConfig compaction_config_from_env() {
 }
 
 bool is_tool_results_message(const Message& m) {
+    if (m.role == "tool") return true;
     if (m.role != "user") return false;
     static constexpr std::string_view kPrefix = "[TOOL RESULTS]";
-    return m.content.size() >= kPrefix.size() &&
-           m.content.compare(0, kPrefix.size(), kPrefix) == 0;
+    if (m.content.size() >= kPrefix.size() &&
+        m.content.compare(0, kPrefix.size(), kPrefix) == 0) {
+        return true;
+    }
+    static constexpr std::string_view kAttachPrefix = "Tool attachments:";
+    if (m.content.size() >= kAttachPrefix.size() &&
+        m.content.compare(0, kAttachPrefix.size(), kAttachPrefix) == 0) {
+        return true;
+    }
+    if (m.content.empty() && !m.parts.empty() &&
+        m.parts.front().kind == ContentPart::TEXT &&
+        m.parts.front().text == kAttachPrefix) {
+        return true;
+    }
+    return false;
 }
 
 size_t compute_cut_index(const std::vector<Message>& history,
-                         size_t keep_messages) {
+                         size_t keep_messages,
+                         bool allow_mid_turn,
+                         size_t min_cut) {
     if (keep_messages == 0 || history.size() <= keep_messages) return 0;
-    size_t cut = history.size() - keep_messages;
+    const size_t cut = history.size() - keep_messages;
+    if (cut <= min_cut) return 0;
 
-    auto is_good_start = [&](size_t i) -> bool {
+    auto is_good_user_start = [&](size_t i) -> bool {
         if (i >= history.size()) return false;
         if (history[i].role != "user") return false;
         if (is_tool_results_message(history[i])) return false;
         return true;
     };
 
-    if (is_good_start(cut)) return cut;
+    // Walk back from `cut` down to `min_cut + 1` so the kept tail starts on a
+    // real user turn (not a tool re-entry frame) when possible.
+    for (size_t i = cut; i > min_cut; --i) {
+        if (is_good_user_start(i)) return i;
+    }
 
-    // Walk back so the kept tail starts on a real user turn (not a tool
-    // re-entry frame) when the raw cut would orphan mid-turn.  If no safe
-    // start exists, refuse the cut (0) so callers skip compaction rather
-    // than emit a model view with broken role alternation after the
-    // summary envelope.
-    for (size_t i = cut; i > 0;) {
-        --i;
-        if (is_good_start(i)) return i;
+    // Inside a deep single-turn tool loop there may be no intermediate user
+    // turn after `min_cut`.  When explicitly permitted, fall back to a safe
+    // `assistant` step boundary strictly after `min_cut` so every kept `tool`
+    // result stays paired with its preceding `assistant(tool_calls)` message.
+    // Never cut onto the synthetic summary acknowledgement filler.
+    if (allow_mid_turn) {
+        for (size_t i = cut; i > min_cut; --i) {
+            if (i < history.size() && history[i].role == "assistant") {
+                if (history[i].tool_calls.empty() &&
+                    history[i].content == "Understood — continuing from the summary.") {
+                    continue;
+                }
+                return i;
+            }
+        }
     }
     return 0;
 }
@@ -66,17 +94,23 @@ build_model_messages(const std::vector<Message>& history,
     CompactionState s = state;
     sanitize_compaction_state(s, history.size());
 
+    const size_t start = std::min(s.covered_until, history.size());
     std::vector<Message> out;
     if (!s.summary.empty()) {
         out.push_back(Message{
             "user",
             "[CONVERSATION SUMMARY]\n" + s.summary + "\n[END SUMMARY]"});
-        out.push_back(Message{
-            "assistant",
-            "Understood — continuing from the summary."});
+        // Preserve strict user/assistant alternation when the kept tail begins
+        // on an assistant tool-step (mid-turn compaction).
+        const bool tail_starts_with_assistant =
+            (start < history.size() && history[start].role == "assistant");
+        if (!tail_starts_with_assistant) {
+            out.push_back(Message{
+                "assistant",
+                "Understood — continuing from the summary."});
+        }
     }
 
-    const size_t start = std::min(s.covered_until, history.size());
     for (size_t i = start; i < history.size(); ++i)
         out.push_back(history[i]);
     return out;
@@ -84,7 +118,16 @@ build_model_messages(const std::vector<Message>& history,
 
 size_t model_view_char_count(const std::vector<Message>& msgs) {
     size_t n = 0;
-    for (const auto& m : msgs) n += m.content.size();
+    for (const auto& m : msgs) {
+        n += m.content.size();
+        n += m.thinking.size();
+        for (const auto& tc : m.tool_calls) {
+            n += tc.name.size() + tc.arguments.size();
+        }
+        for (const auto& p : m.parts) {
+            if (p.kind == ContentPart::TEXT) n += p.text.size();
+        }
+    }
     return n;
 }
 
@@ -283,7 +326,8 @@ std::string summarize_history_slice(
     const std::vector<Message>& older_slice,
     const std::string& prior_summary,
     const std::string& pinned_facts,
-    int max_tokens) {
+    int max_tokens,
+    CompactionUsage* usage_out) {
     if (model.empty() || older_slice.empty()) return {};
 
     std::ostringstream body;
@@ -305,9 +349,46 @@ std::string summarize_history_slice(
              << "\n[END PINNED FACTS]\n\n";
     }
 
+    static constexpr size_t kMaxMsgChars = 8192;
     body << "[MESSAGES TO SUMMARIZE]\n";
     for (const auto& m : older_slice) {
-        body << m.role << ": " << m.content << "\n---\n";
+        if (m.role == "tool") {
+            body << "tool(" << (m.tool_name.empty() ? "unknown" : m.tool_name) << "): ";
+        } else {
+            body << m.role << ": ";
+        }
+        std::string msg_text;
+        if (!m.parts.empty()) {
+            for (const auto& p : m.parts) {
+                if (p.kind == ContentPart::TEXT && !p.text.empty()) {
+                    if (!msg_text.empty()) msg_text += "\n";
+                    msg_text += p.text;
+                } else if (p.kind == ContentPart::IMAGE) {
+                    if (!msg_text.empty()) msg_text += "\n";
+                    msg_text += "[image attachment]";
+                }
+            }
+        }
+        if (msg_text.empty()) {
+            msg_text = m.content;
+        }
+        if (msg_text.size() > kMaxMsgChars) {
+            body << msg_text.substr(0, kMaxMsgChars) << "...[truncated]";
+        } else {
+            body << msg_text;
+        }
+        if (!m.tool_calls.empty()) {
+            for (const auto& tc : m.tool_calls) {
+                body << "\n  [tool_call " << tc.name << "(";
+                if (tc.arguments.size() > 512) {
+                    body << tc.arguments.substr(0, 512) << "...";
+                } else {
+                    body << tc.arguments;
+                }
+                body << ")]";
+            }
+        }
+        body << "\n---\n";
     }
     body << "[END MESSAGES]\n";
 
@@ -321,6 +402,14 @@ std::string summarize_history_slice(
     req.messages = {{"user", body.str()}};
 
     ApiResponse resp = client.complete(req);
+    if (usage_out) {
+        usage_out->input_tokens += resp.input_tokens;
+        usage_out->output_tokens += resp.output_tokens;
+        if (resp.has_cost) {
+            usage_out->has_cost = true;
+            usage_out->cost_usd += resp.cost_usd;
+        }
+    }
     if (!resp.ok || resp.content.empty()) return {};
     return resp.content;
 }
@@ -330,10 +419,13 @@ bool run_compaction(ApiClient& client,
                     const std::vector<Message>& history,
                     CompactionState& state,
                     const CompactionConfig& cfg,
-                    const std::string& pinned_facts) {
+                    const std::string& pinned_facts,
+                    bool allow_mid_turn,
+                    CompactionUsage* usage_out) {
     sanitize_compaction_state(state, history.size());
 
-    const size_t cut = compute_cut_index(history, cfg.keep_messages);
+    const size_t cut = compute_cut_index(
+        history, cfg.keep_messages, allow_mid_turn, state.covered_until);
     if (cut == 0 || cut <= state.covered_until) return false;
     if (summarize_model.empty()) return false;
 
@@ -343,7 +435,7 @@ bool run_compaction(ApiClient& client,
 
     std::string summary = summarize_history_slice(
         client, summarize_model, slice, state.summary, pinned_facts,
-        cfg.summary_max_tokens);
+        cfg.summary_max_tokens, usage_out);
 
     if (summary.empty()) {
         std::fprintf(stderr,

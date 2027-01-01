@@ -6,7 +6,9 @@
 #include "core/cli_runner.h"
 #include "core/jit_synthesizer.h"
 #include "core/runtime.h"
+#include "core/session_runtime.h"
 #include "core/tool_registry.h"
+#include "message_codec.h"
 
 #include <atomic>
 #include <chrono>
@@ -708,6 +710,623 @@ TEST_CASE("run_oneshot_v2 loads v2 profiles, skips legacy v1 files, and runs nat
     CHECK(res.agent_id == "helper");
     CHECK(streamed == "Wrote cli_out.txt");
     CHECK(fs::exists(ws.path / "cli_out.txt"));
+}
+
+TEST_CASE("ToolRegistry::is_concurrent_safe respects static flags, predicates, and fail-closed defaults") {
+    ToolRegistry reg;
+    BuiltinToolsConfig bcfg;
+    bcfg.allow_fetch = true;
+    bcfg.allow_host_exec = true;
+    bcfg.search_invoker = [](const std::string&, int) { return std::string("ok"); };
+    bcfg.mcp_invoker = [](const std::string&, const std::string&) {
+        return std::string("ok");
+    };
+    register_builtin_tools(reg, bcfg);
+
+    // Built-in read-only tools are concurrent-safe; mutating/stateful tools are not.
+    CHECK(reg.is_concurrent_safe(ToolCall{"1", "read_file", R"({"path":"a"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"2", "list_files", R"({})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"2b", "glob", R"({"pattern":"*.cpp"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"2c", "grep", R"({"pattern":"foo"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"3", "fetch_url", R"({"url":"https://example.com"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"4", "web_search", R"({"query":"x"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"5", "write_file", R"({"path":"a","content":"b"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"5b", "edit_file", R"({"path":"a","old_string":"x","new_string":"y"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"5c", "browse", R"({"url":"https://example.com"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"6", "exec", R"({"command":"echo hi"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"7", "mcp_call", R"({"server":"s","tool":"t"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"8", "unknown_tool", R"({})"}));
+
+    // Dynamic predicate tool: safe only for action=="get"; invalid JSON fails closed.
+    reg.register_tool(
+        ToolDefinition{"kv", "kv store", R"({"type":"object"})"},
+        [](const JsonValue&, const ToolContext&) -> ToolResult { return {true, "ok", {}}; },
+        ToolOptions{false, [](const JsonValue& args) {
+            return args.get_string("action") == "get";
+        }});
+    CHECK(reg.is_concurrent_safe(ToolCall{"9", "kv", R"({"action":"get"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"10", "kv", R"({"action":"set"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"11", "kv", "not valid json"}));
+}
+
+TEST_CASE("CoreRuntime runs contiguous read-only tool calls in parallel and serializes mutating barriers") {
+    ToolRegistry reg;
+
+    std::atomic<int> active_reads{0};
+    std::atomic<int> max_concurrent_reads{0};
+    std::atomic<int> wave1_arrived{0};
+    std::atomic<int> wave2_arrived{0};
+    std::atomic<bool> mut_ran_alone{false};
+    std::atomic<bool> wave2_started_after_mut{false};
+    std::atomic<bool> mut_finished{false};
+
+    auto record_max = [&](int cur) {
+        int prev = max_concurrent_reads.load(std::memory_order_relaxed);
+        while (cur > prev &&
+               !max_concurrent_reads.compare_exchange_weak(
+                   prev, cur, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        }
+    };
+
+    reg.register_tool(
+        ToolDefinition{"par_read", "parallel read", R"({"type":"object"})"},
+        [&](const JsonValue& args, const ToolContext&) -> ToolResult {
+            const int wave = args.get_int("wave", 1);
+            const std::string tag = args.get_string("tag");
+            const int cur = active_reads.fetch_add(1, std::memory_order_acq_rel) + 1;
+            record_max(cur);
+
+            if (wave == 1) {
+                wave1_arrived.fetch_add(1, std::memory_order_acq_rel);
+                for (int i = 0; i < 400 &&
+                                wave1_arrived.load(std::memory_order_acquire) < 2;
+                     ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            } else {
+                if (mut_finished.load(std::memory_order_acquire)) {
+                    wave2_started_after_mut.store(true, std::memory_order_release);
+                }
+                wave2_arrived.fetch_add(1, std::memory_order_acq_rel);
+                for (int i = 0; i < 400 &&
+                                wave2_arrived.load(std::memory_order_acquire) < 2;
+                     ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            }
+
+            // Deliberately let the first item finish slightly later to verify
+            // history & ToolEnd events preserve call order rather than completion order.
+            if (tag == "r0") {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            active_reads.fetch_sub(1, std::memory_order_acq_rel);
+            return {true, "out:" + tag, {}};
+        },
+        ToolOptions{true, {}});
+
+    reg.register_tool(
+        ToolDefinition{"mut_barrier", "mutating barrier", R"({"type":"object"})"},
+        [&](const JsonValue&, const ToolContext&) -> ToolResult {
+            const bool alone =
+                (active_reads.load(std::memory_order_acquire) == 0 &&
+                 wave1_arrived.load(std::memory_order_acquire) == 2 &&
+                 wave2_arrived.load(std::memory_order_acquire) == 0);
+            mut_ran_alone.store(alone, std::memory_order_release);
+            mut_finished.store(true, std::memory_order_release);
+            return {true, "out:mut", {}};
+        });
+
+    ApiClient client({});
+    int step = 0;
+    std::vector<std::string> seen_tool_ids;
+    std::vector<std::string> seen_tool_outputs;
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            if (step++ == 0) {
+                r.tool_calls = {
+                    ToolCall{"id_0", "par_read", R"({"wave":1,"tag":"r0"})"},
+                    ToolCall{"id_1", "par_read", R"({"wave":1,"tag":"r1"})"},
+                    ToolCall{"id_2", "mut_barrier", R"({})"},
+                    ToolCall{"id_3", "par_read", R"({"wave":2,"tag":"r3"})"},
+                    ToolCall{"id_4", "par_read", R"({"wave":2,"tag":"r4"})"},
+                };
+            } else {
+                for (const auto& m : req.messages) {
+                    if (m.role == "tool") {
+                        seen_tool_ids.push_back(m.tool_call_id);
+                        seen_tool_outputs.push_back(m.content);
+                    }
+                }
+                r.content = "all done";
+            }
+            return r;
+        });
+
+    CoreRuntime rt(client, std::move(reg));
+    AgentSpec spec;
+    spec.id = "par";
+    spec.model = "openrouter/openai/gpt-4o-mini";
+    spec.tools = {"par_read", "mut_barrier"};
+
+    std::vector<std::string> event_end_ids;
+    TurnOptions opts;
+    opts.max_parallel_tools = 4;
+    opts.on_event = [&](const RuntimeEvent& ev) {
+        if (ev.kind == RuntimeEvent::Kind::ToolEnd) {
+            event_end_ids.push_back(ev.tool_call_id);
+        }
+    };
+
+    std::vector<Message> hist;
+    auto res = rt.run_turn(spec, hist, "run mixed wave", opts);
+    REQUIRE(res.ok);
+    CHECK(res.content == "all done");
+    CHECK(res.tool_calls_executed == 5);
+    CHECK(max_concurrent_reads >= 2);
+    CHECK(mut_ran_alone);
+    CHECK(wave2_started_after_mut);
+    CHECK(seen_tool_ids == std::vector<std::string>{"id_0", "id_1", "id_2", "id_3", "id_4"});
+    CHECK(seen_tool_outputs == std::vector<std::string>{"out:r0", "out:r1", "out:mut", "out:r3", "out:r4"});
+    CHECK(event_end_ids == std::vector<std::string>{"id_0", "id_1", "id_2", "id_3", "id_4"});
+}
+
+TEST_CASE("CoreRuntime truncates oversized tool output UTF-8 safely with head and tail preserved") {
+    ToolRegistry reg;
+    // Build a multi-byte UTF-8 payload: head marker + repeated 3-byte chars + tail marker.
+    std::string big_output = "HEAD_MARKER:";
+    for (int i = 0; i < 400; ++i) {
+        big_output += "\xE6\x97\xA5"; // U+65E5 (3 UTF-8 bytes)
+    }
+    big_output += ":TAIL_MARKER";
+
+    reg.register_tool(
+        ToolDefinition{"big_tool", "returns large output", R"({"type":"object"})"},
+        [&](const JsonValue&, const ToolContext&) -> ToolResult {
+            return {true, big_output, {}};
+        },
+        ToolOptions{true, {}});
+
+    ApiClient client({});
+    int step = 0;
+    std::string observed_tool_content;
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            if (step++ == 0) {
+                r.tool_calls = {ToolCall{"big_1", "big_tool", "{}"}};
+            } else {
+                for (const auto& m : req.messages) {
+                    if (m.role == "tool") observed_tool_content = m.content;
+                }
+                r.content = "seen";
+            }
+            return r;
+        });
+
+    CoreRuntime rt(client, std::move(reg));
+    AgentSpec spec;
+    spec.id = "trunc";
+    spec.model = "openrouter/openai/gpt-4o-mini";
+    spec.tools = {"big_tool"};
+
+    TurnOptions opts;
+    opts.max_tool_output_chars = 300;
+
+    std::vector<Message> hist;
+    auto res = rt.run_turn(spec, hist, "call big_tool", opts);
+    REQUIRE(res.ok);
+    CHECK(res.tool_outputs_truncated == 1);
+    REQUIRE(observed_tool_content.size() <= 300);
+    CHECK(observed_tool_content.find("HEAD_MARKER:") == 0);
+    CHECK(observed_tool_content.find(":TAIL_MARKER") != std::string::npos);
+    CHECK(observed_tool_content.find("...[truncated ") != std::string::npos);
+
+    // Verify valid UTF-8 (no orphaned continuation bytes or truncated multi-byte sequences).
+    size_t i = 0;
+    bool valid_utf8 = true;
+    while (i < observed_tool_content.size()) {
+        unsigned char c = static_cast<unsigned char>(observed_tool_content[i]);
+        size_t need = 0;
+        if ((c & 0x80) == 0x00) need = 1;
+        else if ((c & 0xE0) == 0xC0) need = 2;
+        else if ((c & 0xF0) == 0xE0) need = 3;
+        else if ((c & 0xF8) == 0xF0) need = 4;
+        else { valid_utf8 = false; break; }
+        if (i + need > observed_tool_content.size()) { valid_utf8 = false; break; }
+        for (size_t j = 1; j < need; ++j) {
+            if ((static_cast<unsigned char>(observed_tool_content[i + j]) & 0xC0) != 0x80) {
+                valid_utf8 = false;
+                break;
+            }
+        }
+        if (!valid_utf8) break;
+        i += need;
+    }
+    CHECK(valid_utf8);
+}
+
+TEST_CASE("CoreRuntime compacts mid-turn tool loops when char budget is exceeded") {
+    ToolRegistry reg;
+    reg.register_tool(
+        ToolDefinition{"step_tool", "returns chunk", R"({"type":"object"})"},
+        [](const JsonValue& args, const ToolContext&) -> ToolResult {
+            const int n = args.get_int("n", 0);
+            return {true, "chunk_" + std::to_string(n) + "_" + std::string(180, 'x'), {}};
+        },
+        ToolOptions{true, {}});
+
+    ApiClient client({});
+    int tool_turns = 0;
+    int summary_calls = 0;
+    bool saw_compacted_view = false;
+    bool compacted_view_alternates_cleanly = false;
+
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            // Summarizer call from run_compaction: no tools + compaction system prompt.
+            if (req.tools.empty() &&
+                req.system_prompt.find("compress conversation history") != std::string::npos) {
+                ++summary_calls;
+                r.content = "- Earlier step_tool chunks collected.\n- Ready to continue.";
+                return r;
+            }
+
+            if (!req.messages.empty() &&
+                req.messages[0].role == "user" &&
+                req.messages[0].content.find("[CONVERSATION SUMMARY]") != std::string::npos) {
+                saw_compacted_view = true;
+                compacted_view_alternates_cleanly =
+                    (req.messages.size() >= 3 &&
+                     req.messages[1].role == "assistant" &&
+                     req.messages[2].role == "tool");
+            }
+
+            if (tool_turns < 4) {
+                r.input_tokens = 100 + tool_turns * 50;
+                r.output_tokens = 10;
+                r.tool_calls = {ToolCall{
+                    "s_" + std::to_string(tool_turns),
+                    "step_tool",
+                    R"({"n":)" + std::to_string(tool_turns) + "}",
+                }};
+                ++tool_turns;
+            } else {
+                r.input_tokens = 77;
+                r.output_tokens = 15;
+                r.content = "synthesized after compaction";
+            }
+            return r;
+        });
+
+    CoreRuntime rt(client, std::move(reg));
+    AgentSpec spec;
+    spec.id = "compactor";
+    // Unknown window model so char_budget_fallback triggers deterministically.
+    spec.model = "ollama/test-compactor";
+    spec.tools = {"step_tool"};
+    spec.max_turns = 8;
+
+    CompactionConfig ccfg;
+    ccfg.enabled = true;
+    ccfg.keep_messages = 4;
+    ccfg.char_budget_fallback = 500;
+
+    int compacted_events = 0;
+    TurnOptions opts;
+    opts.compaction_config = &ccfg;
+    opts.on_event = [&](const RuntimeEvent& ev) {
+        if (ev.kind == RuntimeEvent::Kind::ContextCompacted) {
+            ++compacted_events;
+        }
+    };
+
+    std::vector<Message> hist;
+    auto res = rt.run_turn(spec, hist, "run four steps", opts);
+    REQUIRE(res.ok);
+    CHECK(res.content == "synthesized after compaction");
+    CHECK(summary_calls >= 1);
+    CHECK(res.compactions_performed >= 1);
+    CHECK(compacted_events == res.compactions_performed);
+    CHECK(saw_compacted_view);
+    CHECK(compacted_view_alternates_cleanly);
+    // last_input_tokens records the final API call (77), not the cumulative sum.
+    CHECK(res.last_input_tokens == 77);
+    CHECK(res.input_tokens > 77);
+    // Raw history was never destructively pruned: user + 4*(asst+tool) + final asst = 10.
+    CHECK(hist.size() == 10);
+}
+
+TEST_CASE("CoreRuntime mid-turn compaction accounts for newly appended tool output on known-window models") {
+    ToolRegistry reg;
+    reg.register_tool(
+        ToolDefinition{"big_chunk", "returns 40 KiB chunk", R"({"type":"object"})"},
+        [](const JsonValue&, const ToolContext&) -> ToolResult {
+            return {true, std::string(40 * 1024, 'a'), {}};
+        },
+        ToolOptions{true, {}});
+
+    ApiClient client({});
+    int main_calls = 0;
+    int summary_calls = 0;
+    bool compacted_before_next_call = false;
+
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            if (req.tools.empty() &&
+                req.system_prompt.find("compress conversation history") != std::string::npos) {
+                ++summary_calls;
+                r.input_tokens = 5'000;
+                r.output_tokens = 300;
+                r.has_cost = true;
+                r.cost_usd = 0.0125;
+                r.content = "Compacted large batch.";
+                return r;
+            }
+            const int call = main_calls++;
+            if (call == 0) {
+                // Report 130k / 200k = 65% (below 75% threshold) for Haiku, then
+                // emit 3 parallel 40 KiB tool calls (+120 KiB ~= +30k tokens -> 80%).
+                r.input_tokens = 130'000;
+                r.output_tokens = 20;
+                r.has_cost = true;
+                r.cost_usd = 0.05;
+                r.tool_calls = {
+                    ToolCall{"c0", "big_chunk", "{}"},
+                    ToolCall{"c1", "big_chunk", "{}"},
+                    ToolCall{"c2", "big_chunk", "{}"},
+                };
+            } else if (call == 1) {
+                // Still need > keep_messages (4) so history has 1 + 1 + 3 = 5 msgs.
+                // Compaction MUST already have fired before call 1 was sent.
+                compacted_before_next_call =
+                    (!req.messages.empty() &&
+                     req.messages[0].role == "user" &&
+                     req.messages[0].content.find("Compacted large batch.") != std::string::npos);
+                r.input_tokens = 20'000;
+                r.output_tokens = 10;
+                r.has_cost = true;
+                r.cost_usd = 0.01;
+                r.content = "done";
+            }
+            return r;
+        });
+
+    CoreRuntime rt(client, std::move(reg));
+    AgentSpec spec;
+    spec.id = "haiku_worker";
+    spec.model = "claude-haiku-4-5"; // 200,000-token known context window
+    spec.tools = {"big_chunk"};
+    spec.max_turns = 5;
+
+    CompactionConfig ccfg;
+    ccfg.enabled = true;
+    ccfg.threshold_pct = 75;
+    ccfg.keep_messages = 4;
+
+    TurnOptions opts;
+    opts.compaction_config = &ccfg;
+
+    std::vector<Message> hist;
+    auto res = rt.run_turn(spec, hist, "fetch 3 big chunks", opts);
+    REQUIRE(res.ok);
+    CHECK(summary_calls == 1);
+    CHECK(res.compactions_performed == 1);
+    CHECK(compacted_before_next_call);
+    // Cumulative totals include the summarizer call, while last_input_tokens
+    // stays tied to the executor's latest prompt.
+    CHECK(res.input_tokens == 155'000);
+    CHECK(res.output_tokens == 330);
+    CHECK(res.has_cost);
+    CHECK(res.cost_usd == doctest::Approx(0.0725));
+    CHECK(res.last_input_tokens == 20'000);
+}
+
+TEST_CASE("CoreRuntime cancellation mid-parallel-wave preserves tool_call to tool_result parity") {
+    ToolRegistry reg;
+    auto cancel = std::make_shared<CancelToken>();
+    std::atomic<bool> mut_invoked{false};
+
+    reg.register_tool(
+        ToolDefinition{"par_item", "parallel item", R"({"type":"object"})"},
+        [&](const JsonValue& args, const ToolContext&) -> ToolResult {
+            const std::string tag = args.get_string("tag");
+            if (tag == "cancel_me") {
+                cancel->request_cancel();
+                return {false, "ERR: cancelled", {}};
+            }
+            return {true, "ok:" + tag, {}};
+        },
+        ToolOptions{true, {}});
+
+    reg.register_tool(
+        ToolDefinition{"mut_after", "mutating tool after wave", R"({"type":"object"})"},
+        [&](const JsonValue&, const ToolContext&) -> ToolResult {
+            mut_invoked.store(true, std::memory_order_release);
+            return {true, "mutated", {}};
+        });
+
+    ApiClient client({});
+    client.set_scripted_transport(
+        [&](const ApiRequest&, bool, const StreamCallback*) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            r.tool_calls = {
+                ToolCall{"id_0", "par_item", R"({"tag":"ok0"})"},
+                ToolCall{"id_1", "par_item", R"({"tag":"cancel_me"})"},
+                ToolCall{"id_2", "mut_after", R"({})"},
+            };
+            return r;
+        });
+
+    CoreRuntime rt(client, std::move(reg));
+    AgentSpec spec;
+    spec.id = "cancel_wave";
+    spec.model = "openrouter/openai/gpt-4o-mini";
+    spec.tools = {"par_item", "mut_after"};
+
+    int starts = 0;
+    int ends = 0;
+    TurnOptions opts;
+    opts.cancel = cancel;
+    opts.max_parallel_tools = 2;
+    opts.on_event = [&](const RuntimeEvent& ev) {
+        if (ev.kind == RuntimeEvent::Kind::ToolStart) ++starts;
+        if (ev.kind == RuntimeEvent::Kind::ToolEnd) ++ends;
+    };
+
+    std::vector<Message> hist;
+    auto res = rt.run_turn(spec, hist, "run and cancel", opts);
+    CHECK_FALSE(res.ok);
+    CHECK(res.error_type == "cancelled");
+    CHECK_FALSE(mut_invoked.load(std::memory_order_acquire));
+    CHECK(starts == ends);
+
+    // Every tool_call in the assistant message must have a matching tool reply in history.
+    std::vector<std::string> reply_ids;
+    for (const auto& m : hist) {
+        if (m.role == "tool") reply_ids.push_back(m.tool_call_id);
+    }
+    CHECK(reply_ids == std::vector<std::string>{"id_0", "id_1", "id_2"});
+}
+
+TEST_CASE("SessionRuntime persists mid-turn compaction summary and boundary into durable session state") {
+    SessionRuntime session;
+    int turn1_calls = 0;
+    int summary_calls = 0;
+    bool turn2_saw_midturn_summary = false;
+    bool in_turn2 = false;
+
+    session.client().set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            if (req.tools.empty() &&
+                req.system_prompt.find("compress conversation history") != std::string::npos) {
+                ++summary_calls;
+                r.content = "MIDTURN_SUMMARY_PERSISTED";
+                return r;
+            }
+            if (in_turn2) {
+                if (!req.messages.empty() &&
+                    req.messages[0].role == "user" &&
+                    req.messages[0].content.find("MIDTURN_SUMMARY_PERSISTED") != std::string::npos) {
+                    turn2_saw_midturn_summary = true;
+                }
+                r.input_tokens = 14'000;
+                r.output_tokens = 10;
+                r.content = "turn2 ok";
+                return r;
+            }
+            const int step = turn1_calls++;
+            if (step < 7) {
+                // Step 6 pushes prompt tokens above 75% of Haiku's 200k window
+                // once history has > 16 messages, triggering mid-turn compaction
+                // before step 7.
+                r.input_tokens = (step == 6) ? 160'000 : 50'000;
+                r.output_tokens = 10;
+                r.tool_calls = {
+                    ToolCall{"p_" + std::to_string(step) + "_a", "ping", "{}"},
+                    ToolCall{"p_" + std::to_string(step) + "_b", "ping", "{}"},
+                };
+            } else {
+                r.input_tokens = 12'000;
+                r.output_tokens = 15;
+                r.content = "turn1 ok";
+            }
+            return r;
+        });
+
+    AgentSpec spec;
+    spec.id = "worker";
+    spec.model = "claude-haiku-4-5";
+    spec.tools = {"ping"};
+    spec.max_turns = 12;
+    session.create_agent("worker", spec);
+
+    // Seed an existing session with 6 messages and a prior compaction summary
+    // covering [0..2) so prefix_len == 2 translation is also exercised.
+    {
+        auto root = jobj();
+        auto& rm = root->as_object_mut();
+        rm["version"] = jnum(2);
+        rm["index"] = jarr();
+        std::vector<Message> seed;
+        for (int i = 0; i < 3; ++i) {
+            seed.push_back(Message{"user", "prior user " + std::to_string(i)});
+            seed.push_back(Message{"assistant", "prior assistant " + std::to_string(i)});
+        }
+        auto agents_obj = jobj();
+        agents_obj->as_object_mut()["worker"] = json_parse(encode_messages_json(seed));
+        rm["agents"] = agents_obj;
+
+        CompactionState prior;
+        prior.summary = "PRIOR_SUMMARY";
+        prior.covered_until = 2;
+        prior.generation = 1;
+        prior.boundary_role = "user";
+        prior.boundary_content = "prior user 1";
+        auto comp_obj = jobj();
+        comp_obj->as_object_mut()["worker"] = compaction_to_json(prior);
+        rm["compaction"] = comp_obj;
+
+        REQUIRE(session.load_session_json("conv1", json_serialize(*root)));
+    }
+
+    int checkpoints = 0;
+    SessionTurnOptions sopts;
+    sopts.enable_intent_routing = false;
+    sopts.tools_cfg.allow_fetch = false;
+    sopts.tools_cfg.allow_host_exec = false;
+    sopts.register_extra_tools = [](ToolRegistry& reg) {
+        reg.register_tool(
+            ToolDefinition{"ping", "ping", R"({"type":"object"})"},
+            [](const JsonValue&, const ToolContext&) -> ToolResult {
+                return {true, "pong", {}};
+            },
+            ToolOptions{true, {}});
+    };
+    sopts.on_checkpoint = [&]() { ++checkpoints; };
+
+    auto r1 = session.run_turn("conv1", "worker", "run long loop", sopts);
+    REQUIRE(r1.ok);
+    CHECK(r1.content == "turn1 ok");
+    CHECK(summary_calls == 1);
+    CHECK(r1.compactions_performed == 1);
+    CHECK(checkpoints >= 1);
+
+    // Durable session JSON must contain the mid-turn summary and translated boundary.
+    auto saved = json_parse(session.session_to_json("conv1"));
+    REQUIRE(saved);
+    auto comp_map = saved->get("compaction");
+    REQUIRE(comp_map);
+    auto wcomp_json = comp_map->get("worker");
+    REQUIRE(wcomp_json);
+    CompactionState wcomp = compaction_from_json(wcomp_json.get());
+    CHECK(wcomp.summary == "MIDTURN_SUMMARY_PERSISTED");
+    CHECK(wcomp.generation == 2);
+    CHECK(wcomp.covered_until > 2);
+
+    // Verify boundary index matches the actual message in durable history.
+    auto worker_msgs_json = saved->get("agents")->get("worker");
+    REQUIRE(worker_msgs_json);
+    auto durable_msgs = decode_messages_json(json_serialize(*worker_msgs_json));
+    REQUIRE(wcomp.covered_until < durable_msgs.size());
+    CHECK(durable_msgs[wcomp.covered_until].role == wcomp.boundary_role);
+
+    // Turn 2 must reuse the persisted mid-turn summary immediately on its first request.
+    in_turn2 = true;
+    auto r2 = session.run_turn("conv1", "worker", "follow up", sopts);
+    REQUIRE(r2.ok);
+    CHECK(r2.content == "turn2 ok");
+    CHECK(turn2_saw_midturn_summary);
 }
 
 TEST_CASE("builtin edit_file handles unique, replace_all, safety, confirm, and interceptor") {

@@ -490,6 +490,13 @@ core::SessionTurnOptions ReplSession::build_pane_turn_options(
             if (pump_notify) pump_notify();
             break;
         }
+        case K::ContextCompacted: {
+            if (!ev.text.empty()) {
+                p->output_queue.push_thinking(ev.text, ev.agent_id);
+                if (pump_notify) pump_notify();
+            }
+            break;
+        }
         case K::TextDelta:
         case K::AgentSpawned:
         case K::AgentTeardown:

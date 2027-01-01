@@ -521,6 +521,8 @@ void cmd_oneshot(const std::string& agent_id, const std::string& msg,
             std::cerr << "[tool] " << ev.tool_name << " " << ev.tool_args << "\n";
         } else if (ev.kind == core::RuntimeEvent::Kind::ToolEnd) {
             std::cerr << "[tool] " << ev.tool_name << (ev.ok ? " ok\n" : " failed\n");
+        } else if (ev.kind == core::RuntimeEvent::Kind::ContextCompacted) {
+            std::cerr << "[compaction] " << ev.text << "\n";
         }
     };
 

@@ -424,6 +424,179 @@ TEST_CASE("is_tool_results_message detects prefix") {
     CHECK(is_tool_results_message(Message{"user", "[TOOL RESULTS]\nok"}));
     CHECK_FALSE(is_tool_results_message(Message{"user", "hello"}));
     CHECK_FALSE(is_tool_results_message(Message{"assistant", "[TOOL RESULTS]"}));
+
+    // Native v2 tool messages and synthetic attachment carrier user messages.
+    Message tool_msg;
+    tool_msg.role = "tool";
+    tool_msg.tool_call_id = "tc_1";
+    tool_msg.tool_name = "read_file";
+    tool_msg.content = "file contents";
+    CHECK(is_tool_results_message(tool_msg));
+
+    Message att_text;
+    att_text.role = "user";
+    att_text.content = "Tool attachments:";
+    CHECK(is_tool_results_message(att_text));
+
+    Message att_parts;
+    att_parts.role = "user";
+    att_parts.parts.push_back(ContentPart{ContentPart::TEXT, "Tool attachments:"});
+    CHECK(is_tool_results_message(att_parts));
+}
+
+TEST_CASE("compute_cut_index allow_mid_turn cuts cleanly on native tool-loop assistant steps") {
+    // Simulate a single user turn with 5 assistant(tool_calls) -> tool cycles.
+    std::vector<Message> hist;
+    hist.push_back(Message{"user", "inspect all five modules"});
+    for (int i = 0; i < 5; ++i) {
+        Message a;
+        a.role = "assistant";
+        a.tool_calls.push_back(ToolCall{"tc_" + std::to_string(i), "read_file", "{}"});
+        hist.push_back(std::move(a));
+
+        Message t;
+        t.role = "tool";
+        t.tool_call_id = "tc_" + std::to_string(i);
+        t.tool_name = "read_file";
+        t.content = "contents " + std::to_string(i);
+        hist.push_back(std::move(t));
+    }
+    // Total = 11 messages: [0]=user, [1]=asst0, [2]=tool0, ..., [9]=asst4, [10]=tool4.
+
+    // Without allow_mid_turn, there is no real user turn in (0, 7] so cut is 0.
+    CHECK(compute_cut_index(hist, /*keep_messages=*/4, /*allow_mid_turn=*/false) == 0);
+
+    // With allow_mid_turn, cut lands on an assistant step boundary (never on tool).
+    const size_t cut = compute_cut_index(hist, /*keep_messages=*/4, /*allow_mid_turn=*/true);
+    REQUIRE(cut > 0);
+    REQUIRE(cut < hist.size());
+    CHECK(hist[cut].role == "assistant");
+
+    // build_model_messages omits the redundant assistant filler when tail starts
+    // with role == "assistant" so providers receive strict user -> assistant alternation.
+    CompactionState st;
+    st.summary = "Earlier tool steps summarized.";
+    st.covered_until = cut;
+    st.generation = 1;
+    auto view = build_model_messages(hist, st);
+    REQUIRE(view.size() == 1 + (hist.size() - cut));
+    CHECK(view[0].role == "user");
+    CHECK(view[0].content.find("[CONVERSATION SUMMARY]") != std::string::npos);
+    CHECK(view[1].role == "assistant");
+    CHECK(view[2].role == "tool");
+
+    // Subsequent mid-turn compaction with min_cut = cut advances past the
+    // previous cut inside the same tool loop.
+    for (int i = 5; i < 8; ++i) {
+        Message a;
+        a.role = "assistant";
+        a.tool_calls.push_back(ToolCall{"tc_" + std::to_string(i), "read_file", "{}"});
+        hist.push_back(std::move(a));
+
+        Message t;
+        t.role = "tool";
+        t.tool_call_id = "tc_" + std::to_string(i);
+        t.tool_name = "read_file";
+        t.content = "contents " + std::to_string(i);
+        hist.push_back(std::move(t));
+    }
+    const size_t cut2 = compute_cut_index(
+        hist, /*keep_messages=*/4, /*allow_mid_turn=*/true, /*min_cut=*/cut);
+    CHECK(cut2 > cut);
+    CHECK(hist[cut2].role == "assistant");
+}
+
+TEST_CASE("model_view_char_count counts thinking, tool_calls, and text parts") {
+    Message m;
+    m.role = "assistant";
+    m.content = "abc";
+    m.thinking = "12345";
+    m.tool_calls.push_back(ToolCall{"c1", "read_file", R"({"path":"a.txt"})"});
+    m.parts.push_back(ContentPart{ContentPart::TEXT, "xyz"});
+
+    const size_t expected = m.content.size() + m.thinking.size() +
+                            m.tool_calls[0].name.size() +
+                            m.tool_calls[0].arguments.size() + 3;
+    CHECK(model_view_char_count({m}) == expected);
+}
+
+TEST_CASE("run_compaction includes tool attachment text from parts and skips summary filler cut") {
+    std::vector<Message> hist;
+    hist.push_back(Message{"user", "[CONVERSATION SUMMARY]\nPrior facts\n[END SUMMARY]"});
+    hist.push_back(Message{"assistant", "Understood — continuing from the summary."});
+    hist.push_back(Message{"user", "inspect screenshot"});
+
+    Message a0;
+    a0.role = "assistant";
+    a0.tool_calls.push_back(ToolCall{"tc_0", "browse", "{}"});
+    hist.push_back(std::move(a0));
+
+    Message t0;
+    t0.role = "tool";
+    t0.tool_call_id = "tc_0";
+    t0.tool_name = "browse";
+    t0.content = "captured screenshot";
+    hist.push_back(std::move(t0));
+
+    // Tool attachment message with empty content and authoritative parts body.
+    Message att;
+    att.role = "user";
+    att.parts.push_back(ContentPart{ContentPart::TEXT, "Tool attachments:"});
+    att.parts.push_back(ContentPart{ContentPart::TEXT, "Screenshot caption: checkout error 502"});
+    ContentPart img;
+    img.kind = ContentPart::IMAGE;
+    img.image_data = "AAAA";
+    img.media_type = "image/png";
+    att.parts.push_back(std::move(img));
+    hist.push_back(std::move(att));
+
+    for (int i = 1; i <= 3; ++i) {
+        Message a;
+        a.role = "assistant";
+        a.tool_calls.push_back(ToolCall{"tc_" + std::to_string(i), "read_file", "{}"});
+        hist.push_back(std::move(a));
+
+        Message t;
+        t.role = "tool";
+        t.tool_call_id = "tc_" + std::to_string(i);
+        t.tool_name = "read_file";
+        t.content = "file " + std::to_string(i);
+        hist.push_back(std::move(t));
+    }
+
+    // Even with a large keep_messages that would otherwise reach index 1,
+    // compute_cut_index must never land on the synthetic assistant filler.
+    const size_t cut_near_front = compute_cut_index(
+        hist, /*keep_messages=*/hist.size() - 2, /*allow_mid_turn=*/true);
+    CHECK(cut_near_front != 1);
+
+    std::string observed_summarizer_prompt;
+    ApiClient client({});
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            if (!req.messages.empty()) {
+                observed_summarizer_prompt = req.messages.front().content;
+            }
+            ApiResponse r;
+            r.ok = true;
+            r.content = "Summary preserving checkout error 502.";
+            return r;
+        });
+
+    CompactionState st;
+    CompactionConfig cfg;
+    cfg.keep_messages = 4;
+    // First compaction cuts at the real user turn (index 2).
+    REQUIRE(run_compaction(client, "ollama/test", hist, st, cfg, "", /*allow_mid_turn=*/true));
+    CHECK(st.covered_until == 2);
+
+    // Second mid-turn compaction advances past the tool attachment message at index 5
+    // and must include its authoritative `parts` text and image marker in the prompt.
+    observed_summarizer_prompt.clear();
+    REQUIRE(run_compaction(client, "ollama/test", hist, st, cfg, "", /*allow_mid_turn=*/true));
+    CHECK(st.covered_until > 5);
+    CHECK(observed_summarizer_prompt.find("Screenshot caption: checkout error 502") != std::string::npos);
+    CHECK(observed_summarizer_prompt.find("[image attachment]") != std::string::npos);
 }
 
 TEST_CASE("context_window helpers match prior sidebar behavior") {
