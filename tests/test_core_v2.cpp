@@ -14,6 +14,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -188,6 +189,33 @@ TEST_CASE("builtin workspace tools confine reads/writes and respect ConfirmFn") 
     auto ok_e = reg.invoke(ToolCall{"8", "exec", R"({"command":"echo hi"})"}, {"*"}, ctx);
     CHECK(ok_e.ok);
     CHECK(ok_e.output == "SANDBOX:echo hi");
+}
+
+TEST_CASE("builtin host exec tool honors ToolContext::cancel") {
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fs_read = false;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = true;
+    register_builtin_tools(reg, cfg);
+
+    std::atomic<bool> cancel{false};
+    ToolContext ctx;
+    ctx.cancel = &cancel;
+
+    std::thread stopper([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        cancel.store(true, std::memory_order_release);
+    });
+
+    const auto start = std::chrono::steady_clock::now();
+    auto res = reg.invoke(ToolCall{"1", "exec", R"({"command":"sleep 10"})"}, {"exec"}, ctx);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    stopper.join();
+
+    CHECK_FALSE(res.ok);
+    CHECK(res.output.find("ERR: request cancelled") != std::string::npos);
+    CHECK(elapsed < std::chrono::seconds(3));
 }
 
 TEST_CASE("CoreRuntime::run_turn executes multi-step native JSON tool loop and streaming") {
