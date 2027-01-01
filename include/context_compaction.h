@@ -139,6 +139,15 @@ bool fold_compaction_gap(ApiClient& client,
     const std::string& advisor_model,
     const std::string& executor_model);
 
+// Usage recorded by a compaction summarization call so callers can include
+// compaction tokens and cost in turn/session totals.
+struct CompactionUsage {
+    int input_tokens = 0;
+    int output_tokens = 0;
+    double cost_usd = 0.0;
+    bool has_cost = false;
+};
+
 // One-shot history-less summarize.  Empty string on failure.
 [[nodiscard]] std::string summarize_history_slice(
     ApiClient& client,
@@ -146,7 +155,8 @@ bool fold_compaction_gap(ApiClient& client,
     const std::vector<Message>& older_slice,
     const std::string& prior_summary,
     const std::string& pinned_facts,
-    int max_tokens = 1024);
+    int max_tokens = 1024,
+    CompactionUsage* usage_out = nullptr);
 
 // Attempt compaction.  On success updates state and returns true.
 // Fail-open: leaves state unchanged and returns false on error / nothing to do.
@@ -156,7 +166,8 @@ bool run_compaction(ApiClient& client,
                     CompactionState& state,
                     const CompactionConfig& cfg,
                     const std::string& pinned_facts = {},
-                    bool allow_mid_turn = false);
+                    bool allow_mid_turn = false,
+                    CompactionUsage* usage_out = nullptr);
 
 // If covered_until is past history_len, clear state; otherwise no-op.
 void sanitize_compaction_state(CompactionState& state, size_t history_len);

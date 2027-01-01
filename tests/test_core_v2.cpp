@@ -1063,6 +1063,10 @@ TEST_CASE("CoreRuntime mid-turn compaction accounts for newly appended tool outp
             if (req.tools.empty() &&
                 req.system_prompt.find("compress conversation history") != std::string::npos) {
                 ++summary_calls;
+                r.input_tokens = 5'000;
+                r.output_tokens = 300;
+                r.has_cost = true;
+                r.cost_usd = 0.0125;
                 r.content = "Compacted large batch.";
                 return r;
             }
@@ -1072,6 +1076,8 @@ TEST_CASE("CoreRuntime mid-turn compaction accounts for newly appended tool outp
                 // emit 3 parallel 40 KiB tool calls (+120 KiB ~= +30k tokens -> 80%).
                 r.input_tokens = 130'000;
                 r.output_tokens = 20;
+                r.has_cost = true;
+                r.cost_usd = 0.05;
                 r.tool_calls = {
                     ToolCall{"c0", "big_chunk", "{}"},
                     ToolCall{"c1", "big_chunk", "{}"},
@@ -1086,6 +1092,8 @@ TEST_CASE("CoreRuntime mid-turn compaction accounts for newly appended tool outp
                      req.messages[0].content.find("Compacted large batch.") != std::string::npos);
                 r.input_tokens = 20'000;
                 r.output_tokens = 10;
+                r.has_cost = true;
+                r.cost_usd = 0.01;
                 r.content = "done";
             }
             return r;
@@ -1112,6 +1120,81 @@ TEST_CASE("CoreRuntime mid-turn compaction accounts for newly appended tool outp
     CHECK(summary_calls == 1);
     CHECK(res.compactions_performed == 1);
     CHECK(compacted_before_next_call);
+    // Cumulative totals include the summarizer call, while last_input_tokens
+    // stays tied to the executor's latest prompt.
+    CHECK(res.input_tokens == 155'000);
+    CHECK(res.output_tokens == 330);
+    CHECK(res.has_cost);
+    CHECK(res.cost_usd == doctest::Approx(0.0725));
+    CHECK(res.last_input_tokens == 20'000);
+}
+
+TEST_CASE("CoreRuntime cancellation mid-parallel-wave preserves tool_call to tool_result parity") {
+    ToolRegistry reg;
+    auto cancel = std::make_shared<CancelToken>();
+    std::atomic<bool> mut_invoked{false};
+
+    reg.register_tool(
+        ToolDefinition{"par_item", "parallel item", R"({"type":"object"})"},
+        [&](const JsonValue& args, const ToolContext&) -> ToolResult {
+            const std::string tag = args.get_string("tag");
+            if (tag == "cancel_me") {
+                cancel->request_cancel();
+                return {false, "ERR: cancelled", {}};
+            }
+            return {true, "ok:" + tag, {}};
+        },
+        ToolOptions{true, {}});
+
+    reg.register_tool(
+        ToolDefinition{"mut_after", "mutating tool after wave", R"({"type":"object"})"},
+        [&](const JsonValue&, const ToolContext&) -> ToolResult {
+            mut_invoked.store(true, std::memory_order_release);
+            return {true, "mutated", {}};
+        });
+
+    ApiClient client({});
+    client.set_scripted_transport(
+        [&](const ApiRequest&, bool, const StreamCallback*) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            r.tool_calls = {
+                ToolCall{"id_0", "par_item", R"({"tag":"ok0"})"},
+                ToolCall{"id_1", "par_item", R"({"tag":"cancel_me"})"},
+                ToolCall{"id_2", "mut_after", R"({})"},
+            };
+            return r;
+        });
+
+    CoreRuntime rt(client, std::move(reg));
+    AgentSpec spec;
+    spec.id = "cancel_wave";
+    spec.model = "openrouter/openai/gpt-4o-mini";
+    spec.tools = {"par_item", "mut_after"};
+
+    int starts = 0;
+    int ends = 0;
+    TurnOptions opts;
+    opts.cancel = cancel;
+    opts.max_parallel_tools = 2;
+    opts.on_event = [&](const RuntimeEvent& ev) {
+        if (ev.kind == RuntimeEvent::Kind::ToolStart) ++starts;
+        if (ev.kind == RuntimeEvent::Kind::ToolEnd) ++ends;
+    };
+
+    std::vector<Message> hist;
+    auto res = rt.run_turn(spec, hist, "run and cancel", opts);
+    CHECK_FALSE(res.ok);
+    CHECK(res.error_type == "cancelled");
+    CHECK_FALSE(mut_invoked.load(std::memory_order_acquire));
+    CHECK(starts == ends);
+
+    // Every tool_call in the assistant message must have a matching tool reply in history.
+    std::vector<std::string> reply_ids;
+    for (const auto& m : hist) {
+        if (m.role == "tool") reply_ids.push_back(m.tool_call_id);
+    }
+    CHECK(reply_ids == std::vector<std::string>{"id_0", "id_1", "id_2"});
 }
 
 TEST_CASE("SessionRuntime persists mid-turn compaction summary and boundary into durable session state") {

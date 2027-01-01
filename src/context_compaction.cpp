@@ -326,7 +326,8 @@ std::string summarize_history_slice(
     const std::vector<Message>& older_slice,
     const std::string& prior_summary,
     const std::string& pinned_facts,
-    int max_tokens) {
+    int max_tokens,
+    CompactionUsage* usage_out) {
     if (model.empty() || older_slice.empty()) return {};
 
     std::ostringstream body;
@@ -401,6 +402,14 @@ std::string summarize_history_slice(
     req.messages = {{"user", body.str()}};
 
     ApiResponse resp = client.complete(req);
+    if (usage_out) {
+        usage_out->input_tokens += resp.input_tokens;
+        usage_out->output_tokens += resp.output_tokens;
+        if (resp.has_cost) {
+            usage_out->has_cost = true;
+            usage_out->cost_usd += resp.cost_usd;
+        }
+    }
     if (!resp.ok || resp.content.empty()) return {};
     return resp.content;
 }
@@ -411,7 +420,8 @@ bool run_compaction(ApiClient& client,
                     CompactionState& state,
                     const CompactionConfig& cfg,
                     const std::string& pinned_facts,
-                    bool allow_mid_turn) {
+                    bool allow_mid_turn,
+                    CompactionUsage* usage_out) {
     sanitize_compaction_state(state, history.size());
 
     const size_t cut = compute_cut_index(
@@ -425,7 +435,7 @@ bool run_compaction(ApiClient& client,
 
     std::string summary = summarize_history_slice(
         client, summarize_model, slice, state.summary, pinned_facts,
-        cfg.summary_max_tokens);
+        cfg.summary_max_tokens, usage_out);
 
     if (summary.empty()) {
         std::fprintf(stderr,

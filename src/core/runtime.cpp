@@ -437,9 +437,18 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
                                     uncompacted_len,
                                     model_chars)) {
                 const size_t prev_covered = comp_state->covered_until;
-                if (run_compaction(client_, comp_model, history, *comp_state,
-                                   *opts.compaction_config, pinned_task,
-                                   /*allow_mid_turn=*/true)) {
+                CompactionUsage comp_usage;
+                const bool compacted_ok = run_compaction(
+                    client_, comp_model, history, *comp_state,
+                    *opts.compaction_config, pinned_task,
+                    /*allow_mid_turn=*/true, &comp_usage);
+                out.input_tokens += comp_usage.input_tokens;
+                out.output_tokens += comp_usage.output_tokens;
+                if (comp_usage.has_cost) {
+                    out.has_cost = true;
+                    out.cost_usd += comp_usage.cost_usd;
+                }
+                if (compacted_ok) {
                     model_view = build_model_messages(history, *comp_state);
                     model_chars = model_view_char_count(model_view);
                     last_prompt_tokens = 0;
@@ -603,8 +612,22 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
         // (read-only) calls execute in parallel while preserving exact causality
         // around mutating calls and deterministic history/event ordering.
         const size_t total_calls = resp.tool_calls.size();
+        auto append_cancelled_replies_from = [&](size_t start_idx) {
+            for (size_t j = start_idx; j < total_calls; ++j) {
+                const auto& rem = resp.tool_calls[j];
+                Message tmsg;
+                tmsg.role = "tool";
+                tmsg.tool_call_id = rem.id;
+                tmsg.tool_name = rem.name;
+                tmsg.tool_is_error = true;
+                tmsg.content = "ERR: cancelled";
+                history.push_back(std::move(tmsg));
+            }
+        };
+
         for (size_t idx = 0; idx < total_calls; ) {
             if (is_cancelled(opts, client_)) {
+                append_cancelled_replies_from(idx);
                 out.ok = false;
                 out.error = "request cancelled";
                 out.error_type = "cancelled";
@@ -654,15 +677,18 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
                 }
                 for (auto& th : workers) th.join();
 
+                // Always commit every call in the wave (pairing every ToolStart
+                // with a ToolEnd and preserving tool_call -> tool_result parity).
+                for (size_t k = 0; k < wave_len; ++k) {
+                    commit_tool_result(resp.tool_calls[idx + k], std::move(wave_results[k]));
+                }
+
                 if (is_cancelled(opts, client_)) {
+                    append_cancelled_replies_from(end);
                     out.ok = false;
                     out.error = "request cancelled";
                     out.error_type = "cancelled";
                     return finish(turn);
-                }
-
-                for (size_t k = 0; k < wave_len; ++k) {
-                    commit_tool_result(resp.tool_calls[idx + k], std::move(wave_results[k]));
                 }
             }
             idx = end;
