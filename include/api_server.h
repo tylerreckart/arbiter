@@ -83,9 +83,11 @@ struct Tenant;
 // dangling pointer.
 struct InFlightRegistry {
     struct Entry {
-        Orchestrator*      orch        = nullptr;
-        int64_t            tenant_id   = 0;
-        std::atomic<bool>* cancel_flag = nullptr;  // reconcile; JIT ensure also sets orch
+        Orchestrator*                orch         = nullptr;
+        int64_t                      tenant_id    = 0;
+        std::atomic<bool>*           cancel_flag  = nullptr;  // reconcile; JIT ensure also sets cancel_token
+        ApiClient*                   client       = nullptr;  // v2 CoreRuntime client
+        std::shared_ptr<CancelToken> cancel_token;            // v2 CoreRuntime per-request cancel
     };
     std::mutex                           mu;
     std::unordered_map<std::string, Entry> by_id;
@@ -197,6 +199,10 @@ struct ApiServerOptions {
     // operators terminating TLS in front of arbiter should set this
     // explicitly so cards advertise the public https:// origin.
     std::string public_base_url;
+
+    // Optional test seam propagated into per-request v2 ApiClients.
+    // Production leaves this empty.
+    ApiClient::ScriptedTransport scripted_transport;
 
 };
 
