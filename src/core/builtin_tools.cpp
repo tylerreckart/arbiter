@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -632,6 +633,52 @@ private:
             return true;
         }
 
+        static int hex_val(char c) {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+            return -1;
+        }
+
+        bool parse_char_escape(char e, unsigned char& ch, std::string& err) {
+            switch (e) {
+                case 'n': ch = '\n'; return true;
+                case 'r': ch = '\r'; return true;
+                case 't': ch = '\t'; return true;
+                case 'f': ch = '\f'; return true;
+                case 'v': ch = '\v'; return true;
+                case '0':
+                    if (pos_ < pat_.size() && pat_[pos_] >= '0' && pat_[pos_] <= '7') {
+                        err = "octal escapes are not supported";
+                        return false;
+                    }
+                    ch = '\0';
+                    return true;
+                case 'x': {
+                    if (pos_ + 1 >= pat_.size()) {
+                        err = "invalid \\xHH hex escape";
+                        return false;
+                    }
+                    const int hi = hex_val(pat_[pos_]);
+                    const int lo = hex_val(pat_[pos_ + 1]);
+                    if (hi < 0 || lo < 0) {
+                        err = "invalid \\xHH hex escape";
+                        return false;
+                    }
+                    pos_ += 2;
+                    ch = static_cast<unsigned char>((hi << 4) | lo);
+                    return true;
+                }
+                default:
+                    if (std::isalnum(static_cast<unsigned char>(e))) {
+                        err = std::string("unsupported escape sequence '\\") + e + "'";
+                        return false;
+                    }
+                    ch = static_cast<unsigned char>(e);
+                    return true;
+            }
+        }
+
         bool parse_escape(Node& out, std::string& err) {
             ++pos_;  // consume '\'
             if (pos_ >= pat_.size()) {
@@ -655,13 +702,13 @@ private:
                 case 'B':
                     out.kind = NodeKind::NonWordBoundary;
                     return true;
-                case 'n': out.kind = NodeKind::Literal; out.ch = '\n'; return true;
-                case 'r': out.kind = NodeKind::Literal; out.ch = '\r'; return true;
-                case 't': out.kind = NodeKind::Literal; out.ch = '\t'; return true;
-                default:
+                default: {
+                    unsigned char ch = 0;
+                    if (!parse_char_escape(e, ch, err)) return false;
                     out.kind = NodeKind::Literal;
-                    out.ch = static_cast<unsigned char>(e);
+                    out.ch = ch;
                     return true;
+                }
             }
         }
 
@@ -679,10 +726,12 @@ private:
                         is_shorthand = true;
                         shorthand = e;
                         return true;
-                    case 'n': ch = '\n'; return true;
-                    case 'r': ch = '\r'; return true;
-                    case 't': ch = '\t'; return true;
-                    default:  ch = static_cast<unsigned char>(e); return true;
+                    case 'b':
+                        // Inside `[...]`, `\b` matches backspace (0x08) in ECMAScript.
+                        ch = '\b';
+                        return true;
+                    default:
+                        return parse_char_escape(e, ch, err);
                 }
             }
             ch = static_cast<unsigned char>(pat_[pos_++]);
@@ -1154,15 +1203,19 @@ ToolResult handle_edit_file(const JsonValue& args,
             in.read(out_content.data(), static_cast<std::streamsize>(file_size));
             out_content.resize(static_cast<size_t>(in.gcount()));
         }
-        // Check for trailing bytes if the file grew concurrently during read.
-        if (in.peek() != std::ifstream::traits_type::eof()) {
-            std::string tail((std::istreambuf_iterator<char>(in)),
-                             std::istreambuf_iterator<char>());
-            if (tail.size() > kMaxWriteBytes - out_content.size()) {
+        // Bounded read of any trailing bytes if the file grew concurrently during read.
+        char chunk[8192];
+        while (in) {
+            const size_t remaining = kMaxWriteBytes - out_content.size();
+            const size_t to_read = std::min(sizeof(chunk), remaining + 1);
+            in.read(chunk, static_cast<std::streamsize>(to_read));
+            const size_t got = static_cast<size_t>(in.gcount());
+            if (got == 0) break;
+            if (got > remaining) {
                 out_err = "ERR: file exceeds 10 MiB edit cap: " + rel;
                 return false;
             }
-            out_content.append(tail);
+            out_content.append(chunk, got);
         }
         return true;
     };
@@ -1495,7 +1548,8 @@ bool verify_navigated_url_ssrf(const std::string& mcp_output, std::string& block
 
 ToolResult handle_browse(const JsonValue& args,
                          const ToolContext& ctx,
-                         const MCPInvoker& mcp) {
+                         const MCPInvoker& mcp,
+                         std::timed_mutex& browse_mu) {
     const std::string url = args.get_string("url");
     if (url.empty()) return {false, "ERR: browse requires 'url'", {}};
 
@@ -1511,10 +1565,12 @@ ToolResult handle_browse(const JsonValue& args,
 
     if (is_cancelled(ctx)) return {false, "ERR: request cancelled", {}};
 
-    // Serialize navigate + snapshot so concurrent browse calls cannot interleave
-    // on the shared Playwright MCP page.
-    static std::mutex browse_mu;
-    std::lock_guard<std::mutex> lk(browse_mu);
+    // Serialize navigate + snapshot within this session's browser instance,
+    // polling cancellation so a cancelled waiter does not block indefinitely.
+    std::unique_lock<std::timed_mutex> lk(browse_mu, std::defer_lock);
+    while (!lk.try_lock_for(std::chrono::milliseconds(10))) {
+        if (is_cancelled(ctx)) return {false, "ERR: request cancelled", {}};
+    }
 
     if (is_cancelled(ctx)) return {false, "ERR: request cancelled", {}};
 
@@ -1738,14 +1794,15 @@ void register_builtin_tools(ToolRegistry& registry,
                 return {!result_is_error(res), res, {}};
             });
 
+        auto browse_mu = std::make_shared<std::timed_mutex>();
         registry.register_tool(
             ToolDefinition{
                 "browse",
                 "Render a JS-heavy HTTP(S) page via the configured Playwright MCP server and return its accessibility snapshot (SSRF-guarded).",
                 R"json({"type":"object","properties":{"url":{"type":"string","description":"HTTP or HTTPS URL to browse"}},"required":["url"]})json",
             },
-            [mcp = cfg.mcp_invoker](const JsonValue& args, const ToolContext& ctx) -> ToolResult {
-                return handle_browse(args, ctx, mcp);
+            [mcp = cfg.mcp_invoker, browse_mu](const JsonValue& args, const ToolContext& ctx) -> ToolResult {
+                return handle_browse(args, ctx, mcp, *browse_mu);
             });
     }
 }

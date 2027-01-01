@@ -993,6 +993,26 @@ TEST_CASE("builtin grep linear regex resists catastrophic backtracking") {
         ToolCall{"3", "grep", R"({"pattern":"(a)\\1"})"}, {"*"}, ctx);
     CHECK_FALSE(backref.ok);
     CHECK(backref.output.find("ERR: invalid regex") != std::string::npos);
+
+    // Hex escapes work both outside and inside [...], while unsupported escapes error.
+    {
+        std::ofstream out(ws.path / "hex.txt");
+        out << "ABC\nxyz\n";
+    }
+    auto hex_out = reg.invoke(
+        ToolCall{"4", "grep", R"({"pattern":"\\x41[\\x42-\\x43]","path":"hex.txt"})"}, {"*"}, ctx);
+    REQUIRE(hex_out.ok);
+    CHECK(hex_out.output.find("hex.txt:1:ABC") != std::string::npos);
+
+    auto bad_esc = reg.invoke(
+        ToolCall{"5", "grep", R"({"pattern":"\\u0041","path":"hex.txt"})"}, {"*"}, ctx);
+    CHECK_FALSE(bad_esc.ok);
+    CHECK(bad_esc.output.find("ERR: invalid regex") != std::string::npos);
+
+    auto bad_cls_esc = reg.invoke(
+        ToolCall{"6", "grep", R"({"pattern":"[\\u0041]","path":"hex.txt"})"}, {"*"}, ctx);
+    CHECK_FALSE(bad_cls_esc.ok);
+    CHECK(bad_cls_esc.output.find("ERR: invalid regex") != std::string::npos);
 }
 
 TEST_CASE("builtin edit_file caps expanded size and guards concurrent/post-confirm edits") {
@@ -1143,6 +1163,65 @@ TEST_CASE("builtin browse serializes navigate+snapshot and blocks SSRF redirects
     REQUIRE(trace.size() == 2);
     CHECK(trace[0].rfind("nav:", 0) == 0);
     CHECK(trace[1] == "reset");
+
+    // Cancelled waiter exits promptly without waiting for a slow browse on the same session,
+    // and separate ToolRegistry sessions do not block each other.
+    std::atomic<bool> hold_nav{true};
+    std::atomic<bool> entered_nav{false};
+    ToolRegistry reg_slow;
+    BuiltinToolsConfig cfg_slow;
+    cfg_slow.allow_fs_read = false;
+    cfg_slow.allow_fetch = false;
+    cfg_slow.allow_host_exec = false;
+    cfg_slow.mcp_invoker = [&](const std::string&, const std::string& args) {
+        if (args.find("browser_navigate") != std::string::npos) {
+            entered_nav.store(true, std::memory_order_release);
+            while (hold_nav.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return std::string("Navigated");
+        }
+        return std::string("Snapshot");
+    };
+    register_builtin_tools(reg_slow, cfg_slow);
+
+    std::thread holder([&]() {
+        (void)reg_slow.invoke(
+            ToolCall{"h", "browse", R"({"url":"https://93.184.216.34/slow"})"}, {"*"}, ctx);
+    });
+    while (!entered_nav.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    // Separate session is NOT blocked by reg_slow.
+    ToolRegistry reg_other;
+    BuiltinToolsConfig cfg_other = cfg_slow;
+    cfg_other.mcp_invoker = [](const std::string&, const std::string&) {
+        return std::string("FastOK");
+    };
+    register_builtin_tools(reg_other, cfg_other);
+    auto other_res = reg_other.invoke(
+        ToolCall{"o", "browse", R"({"url":"https://93.184.216.34/fast"})"}, {"*"}, ctx);
+    REQUIRE(other_res.ok);
+    CHECK(other_res.output == "FastOK");
+
+    // Waiter on reg_slow cancels cleanly while holder still holds the session lock.
+    std::atomic<bool> cancel_waiter{false};
+    ToolContext cancel_ctx;
+    cancel_ctx.cancel = &cancel_waiter;
+    ToolResult waiter_res;
+    std::thread waiter([&]() {
+        waiter_res = reg_slow.invoke(
+            ToolCall{"w", "browse", R"({"url":"https://93.184.216.34/wait"})"}, {"*"}, cancel_ctx);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    cancel_waiter.store(true, std::memory_order_release);
+    waiter.join();
+    CHECK_FALSE(waiter_res.ok);
+    CHECK(waiter_res.output.find("cancelled") != std::string::npos);
+
+    hold_nav.store(false, std::memory_order_release);
+    holder.join();
 }
 
 
