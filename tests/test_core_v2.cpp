@@ -715,6 +715,7 @@ TEST_CASE("ToolRegistry::is_concurrent_safe respects static flags, predicates, a
     ToolRegistry reg;
     BuiltinToolsConfig bcfg;
     bcfg.allow_fetch = true;
+    bcfg.allow_browse = true;
     bcfg.allow_host_exec = true;
     bcfg.search_invoker = [](const std::string&, int) { return std::string("ok"); };
     bcfg.mcp_invoker = [](const std::string&, const std::string&) {
@@ -722,12 +723,16 @@ TEST_CASE("ToolRegistry::is_concurrent_safe respects static flags, predicates, a
     };
     register_builtin_tools(reg, bcfg);
 
-    // Built-in read-only tools are concurrent-safe; mutating tools are not.
+    // Built-in read-only tools are concurrent-safe; mutating/stateful tools are not.
     CHECK(reg.is_concurrent_safe(ToolCall{"1", "read_file", R"({"path":"a"})"}));
     CHECK(reg.is_concurrent_safe(ToolCall{"2", "list_files", R"({})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"2b", "glob", R"({"pattern":"*.cpp"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"2c", "grep", R"({"pattern":"foo"})"}));
     CHECK(reg.is_concurrent_safe(ToolCall{"3", "fetch_url", R"({"url":"https://example.com"})"}));
     CHECK(reg.is_concurrent_safe(ToolCall{"4", "web_search", R"({"query":"x"})"}));
     CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"5", "write_file", R"({"path":"a","content":"b"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"5b", "edit_file", R"({"path":"a","old_string":"x","new_string":"y"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"5c", "browse", R"({"url":"https://example.com"})"}));
     CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"6", "exec", R"({"command":"echo hi"})"}));
     CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"7", "mcp_call", R"({"server":"s","tool":"t"})"}));
     CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"8", "unknown_tool", R"({})"}));
@@ -1030,6 +1035,520 @@ TEST_CASE("CoreRuntime compacts mid-turn tool loops when char budget is exceeded
     CHECK(res.input_tokens > 77);
     // Raw history was never destructively pruned: user + 4*(asst+tool) + final asst = 10.
     CHECK(hist.size() == 10);
+}
+
+TEST_CASE("builtin edit_file handles unique, replace_all, safety, confirm, and interceptor") {
+    TempWorkspace ws;
+    {
+        std::ofstream out(ws.path / "code.cpp");
+        out << "int alpha = 1;\nint beta = 2;\nint alpha_copy = alpha;\n";
+    }
+    fs::create_symlink(ws.path / "code.cpp", ws.path / "link.cpp");
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+    ctx.workspace_root = ws.str();
+
+    // Missing substring fails.
+    auto miss = reg.invoke(
+        ToolCall{"1", "edit_file",
+                 R"({"path":"code.cpp","old_string":"gamma","new_string":"delta"})"},
+        {"*"}, ctx);
+    CHECK_FALSE(miss.ok);
+    CHECK(miss.output.find("did not find") != std::string::npos);
+
+    // Ambiguous match fails when replace_all is false.
+    auto ambig = reg.invoke(
+        ToolCall{"2", "edit_file",
+                 R"({"path":"code.cpp","old_string":"alpha","new_string":"omega"})"},
+        {"*"}, ctx);
+    CHECK_FALSE(ambig.ok);
+    CHECK(ambig.output.find("replace_all") != std::string::npos);
+
+    // Unique match succeeds.
+    auto uniq = reg.invoke(
+        ToolCall{"3", "edit_file",
+                 R"({"path":"code.cpp","old_string":"int beta = 2;","new_string":"int beta = 42;"})"},
+        {"*"}, ctx);
+    REQUIRE(uniq.ok);
+    {
+        std::ifstream in(ws.path / "code.cpp");
+        std::string body((std::istreambuf_iterator<char>(in)), {});
+        CHECK(body.find("int beta = 42;") != std::string::npos);
+        CHECK(body.find("int beta = 2;") == std::string::npos);
+    }
+
+    // replace_all=true updates every occurrence.
+    auto all = reg.invoke(
+        ToolCall{"4", "edit_file",
+                 R"({"path":"code.cpp","old_string":"alpha","new_string":"omega","replace_all":true})"},
+        {"*"}, ctx);
+    REQUIRE(all.ok);
+    {
+        std::ifstream in(ws.path / "code.cpp");
+        std::string body((std::istreambuf_iterator<char>(in)), {});
+        CHECK(body.find("alpha") == std::string::npos);
+        CHECK(body.find("omega_copy = omega;") != std::string::npos);
+    }
+
+    // Symlink and traversal are rejected.
+    auto sym = reg.invoke(
+        ToolCall{"5", "edit_file",
+                 R"({"path":"link.cpp","old_string":"omega","new_string":"z","replace_all":true})"},
+        {"*"}, ctx);
+    CHECK_FALSE(sym.ok);
+    CHECK(sym.output.find("symlink") != std::string::npos);
+
+    auto esc = reg.invoke(
+        ToolCall{"6", "edit_file",
+                 R"({"path":"../outside.cpp","old_string":"a","new_string":"b"})"},
+        {"*"}, ctx);
+    CHECK_FALSE(esc.ok);
+
+    // ConfirmFn decline leaves file untouched.
+    ctx.confirm = [](const ConfirmRequest& req) {
+        CHECK(req.action == "write");
+        CHECK(req.target == "code.cpp");
+        return false;
+    };
+    auto declined = reg.invoke(
+        ToolCall{"7", "edit_file",
+                 R"({"path":"code.cpp","old_string":"beta = 42","new_string":"beta = 99"})"},
+        {"*"}, ctx);
+    CHECK_FALSE(declined.ok);
+    CHECK(declined.output.find("declined") != std::string::npos);
+
+    // WriteInterceptor intercepts edited output without touching disk.
+    std::string intercepted_path, intercepted_body;
+    ToolRegistry ireg;
+    BuiltinToolsConfig icfg;
+    icfg.allow_fetch = false;
+    icfg.allow_host_exec = false;
+    icfg.write_interceptor = [&](const std::string& p, const std::string& body) {
+        intercepted_path = p;
+        intercepted_body = body;
+        return "OK: intercepted " + p;
+    };
+    register_builtin_tools(ireg, icfg);
+    ctx.confirm = nullptr;
+    auto ires = ireg.invoke(
+        ToolCall{"8", "edit_file",
+                 R"({"path":"code.cpp","old_string":"beta = 42","new_string":"beta = 77"})"},
+        {"*"}, ctx);
+    REQUIRE(ires.ok);
+    CHECK(intercepted_path == "code.cpp");
+    CHECK(intercepted_body.find("beta = 77") != std::string::npos);
+}
+
+TEST_CASE("builtin glob and grep tools support patterns, filters, binary skip, and workspace confinement") {
+    TempWorkspace ws;
+    fs::create_directories(ws.path / "src/core");
+    fs::create_directories(ws.path / "include");
+    fs::create_directories(ws.path / "build");
+    {
+        std::ofstream(ws.path / "src/core/runtime.cpp")
+            << "int fn_123() { return 1; }\n// Hello World\n";
+        std::ofstream(ws.path / "include/runtime.h")
+            << "int fn_123();\n// hello world\n";
+        std::ofstream(ws.path / "README.md")
+            << "Literal [brackets] and fn_999\n";
+        std::ofstream(ws.path / "build/ignored.cpp")
+            << "int fn_123() { /* ignored build dir */ }\n";
+        std::ofstream bin(ws.path / "src/blob.bin", std::ios::binary);
+        bin.write("fn_123\0binary_payload", 21);
+    }
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+    ctx.workspace_root = ws.str();
+
+    // glob: basename match skips build/
+    auto g1 = reg.invoke(ToolCall{"1", "glob", R"({"pattern":"*.cpp"})"}, {"*"}, ctx);
+    REQUIRE(g1.ok);
+    CHECK(g1.output == "src/core/runtime.cpp");
+
+    // glob: brace expansion + recursive path
+    auto g2 = reg.invoke(ToolCall{"2", "glob", R"({"pattern":"**/*.{h,cpp}"})"}, {"*"}, ctx);
+    REQUIRE(g2.ok);
+    CHECK(g2.output.find("include/runtime.h") != std::string::npos);
+    CHECK(g2.output.find("src/core/runtime.cpp") != std::string::npos);
+    CHECK(g2.output.find("ignored.cpp") == std::string::npos);
+
+    // glob: traversal blocked
+    auto g_esc = reg.invoke(ToolCall{"3", "glob", R"({"pattern":"*","path":".."})"}, {"*"}, ctx);
+    CHECK_FALSE(g_esc.ok);
+
+    // grep: regex match skips binary and ignored dirs
+    auto r1 = reg.invoke(ToolCall{"4", "grep", R"({"pattern":"fn_[0-9]+"})"}, {"*"}, ctx);
+    REQUIRE(r1.ok);
+    CHECK(r1.output.find("src/core/runtime.cpp:1:") != std::string::npos);
+    CHECK(r1.output.find("include/runtime.h:1:") != std::string::npos);
+    CHECK(r1.output.find("README.md:1:") != std::string::npos);
+    CHECK(r1.output.find("blob.bin") == std::string::npos);
+    CHECK(r1.output.find("ignored.cpp") == std::string::npos);
+
+    // grep: glob filter restricts to *.h
+    auto r2 = reg.invoke(
+        ToolCall{"5", "grep", R"({"pattern":"fn_123","glob":"*.h"})"}, {"*"}, ctx);
+    REQUIRE(r2.ok);
+    CHECK(r2.output.find("include/runtime.h:1:") != std::string::npos);
+    CHECK(r2.output.find("runtime.cpp") == std::string::npos);
+
+    // grep: fixed_strings + case_insensitive
+    auto r3 = reg.invoke(
+        ToolCall{"6", "grep", R"({"pattern":"[BRACKETS]","fixed_strings":true,"case_insensitive":true})"},
+        {"*"}, ctx);
+    REQUIRE(r3.ok);
+    CHECK(r3.output.find("README.md:1:") != std::string::npos);
+
+    // grep: invalid regex surfaces clean ERR
+    auto r_bad = reg.invoke(ToolCall{"7", "grep", R"({"pattern":"[unclosed"})"}, {"*"}, ctx);
+    CHECK_FALSE(r_bad.ok);
+    CHECK(r_bad.output.find("ERR: invalid regex") != std::string::npos);
+
+    // grep: honors ToolContext::cancel
+    std::atomic<bool> cancel{true};
+    ctx.cancel = &cancel;
+    auto r_cancel = reg.invoke(ToolCall{"8", "grep", R"({"pattern":"fn_123"})"}, {"*"}, ctx);
+    CHECK_FALSE(r_cancel.ok);
+    CHECK(r_cancel.output.find("cancelled") != std::string::npos);
+}
+
+TEST_CASE("builtin browse tool composes Playwright MCP navigate+snapshot and enforces SSRF") {
+    std::vector<std::pair<std::string, std::string>> calls;
+    bool fail_nav = false;
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fs_read = false;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    cfg.mcp_invoker = [&](const std::string& kind, const std::string& args) {
+        calls.push_back({kind, args});
+        if (args.find("browser_navigate") != std::string::npos) {
+            if (fail_nav) return std::string("ERR: timeout navigating");
+            return std::string("Navigated");
+        }
+        if (args.find("browser_snapshot") != std::string::npos) {
+            return std::string("- heading: Example Domain\n");
+        }
+        return std::string("ERR: unexpected");
+    };
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+
+    // Non-HTTP and SSRF targets blocked without invoking MCP.
+    auto bad_scheme = reg.invoke(
+        ToolCall{"1", "browse", R"({"url":"file:///etc/passwd"})"}, {"*"}, ctx);
+    CHECK_FALSE(bad_scheme.ok);
+    auto ssrf_loopback = reg.invoke(
+        ToolCall{"2", "browse", R"({"url":"http://127.0.0.1:8080/admin"})"}, {"*"}, ctx);
+    CHECK_FALSE(ssrf_loopback.ok);
+    CHECK(ssrf_loopback.output.find("SSRF") != std::string::npos);
+    auto ssrf_meta = reg.invoke(
+        ToolCall{"3", "browse", R"({"url":"http://metadata.google.internal/"})"}, {"*"}, ctx);
+    CHECK_FALSE(ssrf_meta.ok);
+    CHECK(calls.empty());
+
+    // Happy path navigates with properly JSON-escaped URL then snapshots.
+    auto ok = reg.invoke(
+        ToolCall{"4", "browse", R"({"url":"https://example.com/a?q=\"hi\"\\x"})"}, {"*"}, ctx);
+    REQUIRE(ok.ok);
+    CHECK(ok.output.find("Example Domain") != std::string::npos);
+    REQUIRE(calls.size() == 2);
+    CHECK(calls[0].first == "call");
+    CHECK(calls[0].second.find("playwright browser_navigate ") == 0);
+    CHECK(calls[0].second.find(R"(\"hi\")") != std::string::npos);
+    CHECK(calls[1].second == "playwright browser_snapshot");
+
+    // Navigate failure short-circuits before snapshot.
+    calls.clear();
+    fail_nav = true;
+    auto err = reg.invoke(
+        ToolCall{"5", "browse", R"({"url":"https://example.com/"})"}, {"*"}, ctx);
+    CHECK_FALSE(err.ok);
+    CHECK(err.output.find("ERR: timeout") != std::string::npos);
+    CHECK(calls.size() == 1);
+}
+
+TEST_CASE("builtin grep linear regex resists catastrophic backtracking") {
+    TempWorkspace ws;
+    // 5000 'a's followed by '!' would hang a backtracking engine on `(a+)+$`.
+    {
+        std::ofstream out(ws.path / "adversarial.txt");
+        out << std::string(5000, 'a') << "!\n";
+        out << "word_boundary_test foo123 bar\n";
+    }
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+    ctx.workspace_root = ws.path.string();
+
+    auto t0 = std::chrono::steady_clock::now();
+    auto redos = reg.invoke(
+        ToolCall{"1", "grep", R"({"pattern":"(a+)+$"})"}, {"*"}, ctx);
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(redos.ok);
+    CHECK(redos.output == "(no matches)");
+    CHECK(elapsed_ms < 1000);
+
+    // Anchors, word boundaries, alternation, and bounded repetition work cleanly.
+    auto wb = reg.invoke(
+        ToolCall{"2", "grep", R"({"pattern":"\\bfoo[0-9]{2,4}\\b"})"}, {"*"}, ctx);
+    REQUIRE(wb.ok);
+    CHECK(wb.output.find("adversarial.txt:2:") != std::string::npos);
+
+    // Backreferences and lookarounds are cleanly rejected.
+    auto backref = reg.invoke(
+        ToolCall{"3", "grep", R"({"pattern":"(a)\\1"})"}, {"*"}, ctx);
+    CHECK_FALSE(backref.ok);
+    CHECK(backref.output.find("ERR: invalid regex") != std::string::npos);
+
+    // Hex escapes work both outside and inside [...], while unsupported escapes error.
+    {
+        std::ofstream out(ws.path / "hex.txt");
+        out << "ABC\nxyz\n";
+    }
+    auto hex_out = reg.invoke(
+        ToolCall{"4", "grep", R"({"pattern":"\\x41[\\x42-\\x43]","path":"hex.txt"})"}, {"*"}, ctx);
+    REQUIRE(hex_out.ok);
+    CHECK(hex_out.output.find("hex.txt:1:ABC") != std::string::npos);
+
+    auto bad_esc = reg.invoke(
+        ToolCall{"5", "grep", R"({"pattern":"\\u0041","path":"hex.txt"})"}, {"*"}, ctx);
+    CHECK_FALSE(bad_esc.ok);
+    CHECK(bad_esc.output.find("ERR: invalid regex") != std::string::npos);
+
+    auto bad_cls_esc = reg.invoke(
+        ToolCall{"6", "grep", R"({"pattern":"[\\u0041]","path":"hex.txt"})"}, {"*"}, ctx);
+    CHECK_FALSE(bad_cls_esc.ok);
+    CHECK(bad_cls_esc.output.find("ERR: invalid regex") != std::string::npos);
+}
+
+TEST_CASE("builtin edit_file caps expanded size and guards concurrent/post-confirm edits") {
+    TempWorkspace ws;
+    // 1) Expanded size check rejects replace_all blowup before allocating > 10 MiB.
+    {
+        std::ofstream out(ws.path / "expand.txt", std::ios::binary);
+        out << std::string(4096, 'a');
+    }
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+    ctx.workspace_root = ws.path.string();
+
+    // 4096 * 4096 = 16 MiB > 10 MiB write cap.
+    std::string big_new(4096, 'b');
+    auto blowup = reg.invoke(
+        ToolCall{"1", "edit_file",
+                 std::string(R"({"path":"expand.txt","old_string":"a","new_string":")") +
+                     big_new + R"(","replace_all":true})"},
+        {"*"}, ctx);
+    CHECK_FALSE(blowup.ok);
+    CHECK(blowup.output.find("10 MiB") != std::string::npos);
+
+    // 2) File modified on disk during confirmation is rejected instead of clobbered.
+    {
+        std::ofstream out(ws.path / "shared.txt", std::ios::binary);
+        out << "line1\nline2\n";
+    }
+    ToolContext confirm_ctx = ctx;
+    confirm_ctx.confirm = [&](const ConfirmRequest&) {
+        // Simulate external user edit while approval dialog is open.
+        std::ofstream out(ws.path / "shared.txt", std::ios::binary);
+        out << "line1\nuser_edit\n";
+        return true;
+    };
+    auto stale = reg.invoke(
+        ToolCall{"2", "edit_file",
+                 R"({"path":"shared.txt","old_string":"line1","new_string":"agent_edit"})"},
+        {"*"}, confirm_ctx);
+    CHECK_FALSE(stale.ok);
+    CHECK(stale.output.find("changed on disk") != std::string::npos);
+    {
+        std::ifstream in(ws.path / "shared.txt");
+        std::string content((std::istreambuf_iterator<char>(in)), {});
+        CHECK(content == "line1\nuser_edit\n");
+    }
+
+    // 3) Parallel edits to different lines of the same file serialize cleanly.
+    {
+        std::ofstream out(ws.path / "parallel.txt", std::ios::binary);
+        out << "alpha=1\nbeta=2\n";
+    }
+    ToolResult res_a, res_b;
+    std::thread ta([&]() {
+        res_a = reg.invoke(
+            ToolCall{"3a", "edit_file",
+                     R"({"path":"parallel.txt","old_string":"alpha=1","new_string":"alpha=10"})"},
+            {"*"}, ctx);
+    });
+    std::thread tb([&]() {
+        res_b = reg.invoke(
+            ToolCall{"3b", "edit_file",
+                     R"({"path":"parallel.txt","old_string":"beta=2","new_string":"beta=20"})"},
+            {"*"}, ctx);
+    });
+    ta.join();
+    tb.join();
+    REQUIRE(res_a.ok);
+    REQUIRE(res_b.ok);
+    {
+        std::ifstream in(ws.path / "parallel.txt");
+        std::string content((std::istreambuf_iterator<char>(in)), {});
+        CHECK(content == "alpha=10\nbeta=20\n");
+    }
+}
+
+TEST_CASE("builtin browse serializes navigate+snapshot and blocks SSRF redirects") {
+    std::mutex trace_mu;
+    std::vector<std::string> trace;
+    bool redirect_to_private = false;
+
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fs_read = false;
+    cfg.allow_fetch = false;
+    cfg.allow_host_exec = false;
+    cfg.mcp_invoker = [&](const std::string&, const std::string& args) {
+        if (args.find("browser_navigate") != std::string::npos) {
+            if (args.find("about:blank") != std::string::npos) {
+                std::lock_guard<std::mutex> lk(trace_mu);
+                trace.push_back("reset");
+                return std::string("Navigated to about:blank");
+            }
+            {
+                std::lock_guard<std::mutex> lk(trace_mu);
+                trace.push_back("nav:" + args);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (redirect_to_private) {
+                return std::string("### Page\n- Page URL: http://127.0.0.1:8080/internal\n");
+            }
+            return std::string("### Page\n- Page URL: https://93.184.216.34/ok\n");
+        }
+        if (args.find("browser_snapshot") != std::string::npos) {
+            std::lock_guard<std::mutex> lk(trace_mu);
+            trace.push_back("snap");
+            return std::string("- Page URL: https://93.184.216.34/ok\n- heading: OK\n");
+        }
+        return std::string("ERR: unexpected");
+    };
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+
+    // Parallel browse calls must keep each navigate immediately paired with its snapshot.
+    ToolResult r1, r2;
+    std::thread t1([&]() {
+        r1 = reg.invoke(
+            ToolCall{"1", "browse", R"({"url":"https://93.184.216.34/pageA"})"}, {"*"}, ctx);
+    });
+    std::thread t2([&]() {
+        r2 = reg.invoke(
+            ToolCall{"2", "browse", R"({"url":"https://93.184.216.34/pageB"})"}, {"*"}, ctx);
+    });
+    t1.join();
+    t2.join();
+    REQUIRE(r1.ok);
+    REQUIRE(r2.ok);
+    REQUIRE(trace.size() == 4);
+    CHECK(trace[0].rfind("nav:", 0) == 0);
+    CHECK(trace[1] == "snap");
+    CHECK(trace[2].rfind("nav:", 0) == 0);
+    CHECK(trace[3] == "snap");
+
+    // Redirect landing on a loopback/private URL is blocked and resets tab to about:blank.
+    trace.clear();
+    redirect_to_private = true;
+    auto redir = reg.invoke(
+        ToolCall{"3", "browse", R"({"url":"https://93.184.216.34/redir"})"}, {"*"}, ctx);
+    CHECK_FALSE(redir.ok);
+    CHECK(redir.output.find("SSRF") != std::string::npos);
+    REQUIRE(trace.size() == 2);
+    CHECK(trace[0].rfind("nav:", 0) == 0);
+    CHECK(trace[1] == "reset");
+
+    // Cancelled waiter exits promptly without waiting for a slow browse on the same session,
+    // and separate ToolRegistry sessions do not block each other.
+    std::atomic<bool> hold_nav{true};
+    std::atomic<bool> entered_nav{false};
+    ToolRegistry reg_slow;
+    BuiltinToolsConfig cfg_slow;
+    cfg_slow.allow_fs_read = false;
+    cfg_slow.allow_fetch = false;
+    cfg_slow.allow_host_exec = false;
+    cfg_slow.mcp_invoker = [&](const std::string&, const std::string& args) {
+        if (args.find("browser_navigate") != std::string::npos) {
+            entered_nav.store(true, std::memory_order_release);
+            while (hold_nav.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return std::string("Navigated");
+        }
+        return std::string("Snapshot");
+    };
+    register_builtin_tools(reg_slow, cfg_slow);
+
+    std::thread holder([&]() {
+        (void)reg_slow.invoke(
+            ToolCall{"h", "browse", R"({"url":"https://93.184.216.34/slow"})"}, {"*"}, ctx);
+    });
+    while (!entered_nav.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    // Separate session is NOT blocked by reg_slow.
+    ToolRegistry reg_other;
+    BuiltinToolsConfig cfg_other = cfg_slow;
+    cfg_other.mcp_invoker = [](const std::string&, const std::string&) {
+        return std::string("FastOK");
+    };
+    register_builtin_tools(reg_other, cfg_other);
+    auto other_res = reg_other.invoke(
+        ToolCall{"o", "browse", R"({"url":"https://93.184.216.34/fast"})"}, {"*"}, ctx);
+    REQUIRE(other_res.ok);
+    CHECK(other_res.output == "FastOK");
+
+    // Waiter on reg_slow cancels cleanly while holder still holds the session lock.
+    std::atomic<bool> cancel_waiter{false};
+    ToolContext cancel_ctx;
+    cancel_ctx.cancel = &cancel_waiter;
+    ToolResult waiter_res;
+    std::thread waiter([&]() {
+        waiter_res = reg_slow.invoke(
+            ToolCall{"w", "browse", R"({"url":"https://93.184.216.34/wait"})"}, {"*"}, cancel_ctx);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    cancel_waiter.store(true, std::memory_order_release);
+    waiter.join();
+    CHECK_FALSE(waiter_res.ok);
+    CHECK(waiter_res.output.find("cancelled") != std::string::npos);
+
+    hold_nav.store(false, std::memory_order_release);
+    holder.join();
 }
 
 
