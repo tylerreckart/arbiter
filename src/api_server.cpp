@@ -700,14 +700,18 @@ std::shared_ptr<JsonValue> agent_record_to_json(const AgentRecord& a) {
     }
 }
 
-std::shared_ptr<JsonValue> builtin_jit_router_agent_json() {
+core::AgentSpec builtin_jit_router_agent_spec() {
     core::AgentSpec spec;
     spec.id = "index";
     spec.description = "Intent-routed JIT orchestrator";
     spec.model = core::default_v2_model();
     spec.instructions = "Synthesizes and dispatches minimal native-tool agents per intent.";
     spec.tools = {"read_file", "write_file", "list_files", "fetch_url"};
-    return json_parse(spec.to_json());
+    return spec;
+}
+
+std::shared_ptr<JsonValue> builtin_jit_router_agent_json() {
+    return json_parse(builtin_jit_router_agent_spec().to_json());
 }
 
 void handle_agents_list(int fd, const ApiServerOptions& /*opts*/,
@@ -766,30 +770,11 @@ void handle_a2a_agent_card_get(int fd, const std::string& agent_id,
                                 TenantStore& tenants, const Tenant& tenant) {
     const std::string base = a2a::resolve_public_base_url(opts, req.headers);
 
-    // The built-in master is tenant-agnostic and lives in the orchestrator
-    // factory — it doesn't have a row in tenant_agents, so we resolve it
-    // through the same path GET /v1/agents/index uses.
     if (agent_id == "index") {
-        std::unique_ptr<Orchestrator> orch;
-        try { orch = make_reflect_orchestrator(opts); }
-        catch (const std::exception& e) {
-            log_operator_error("orchestrator init failed", e);
-            auto err = jobj();
-            err->as_object_mut()["error"] = jstr(kTenantInternalError);
-            write_json_response(fd, 500, err);
-            return;
-        }
-        try {
-            auto& cons = orch->get_constitution("index");
-            auto card  = a2a::build_agent_card(cons, "index", base, "index");
-            write_json_response(fd, 200, a2a::to_json(card));
-            return;
-        } catch (const std::out_of_range&) {
-            auto err = jobj();
-            err->as_object_mut()["error"] = jstr("index master missing");
-            write_json_response(fd, 500, err);
-            return;
-        }
+        auto spec = builtin_jit_router_agent_spec();
+        auto card = a2a::build_agent_card(spec, "index", base, "index");
+        write_json_response(fd, 200, a2a::to_json(card));
+        return;
     }
 
     auto rec = tenants.get_agent_record(tenant.id, agent_id);
@@ -801,9 +786,9 @@ void handle_a2a_agent_card_get(int fd, const std::string& agent_id,
         return;
     }
 
-    Constitution cons;
+    core::AgentSpec spec;
     try {
-        cons = Constitution::from_json(rec->agent_def_json);
+        spec = core::AgentSpec::from_json(rec->agent_def_json);
     } catch (const std::exception& e) {
         auto err = jobj();
         err->as_object_mut()["error"] =
@@ -814,7 +799,7 @@ void handle_a2a_agent_card_get(int fd, const std::string& agent_id,
 
     // Version threads the catalog row's updated_at so card consumers can
     // cheap-cache.  Clients re-fetch on a version mismatch.
-    auto card = a2a::build_agent_card(cons, agent_id, base,
+    auto card = a2a::build_agent_card(spec, agent_id, base,
                                        std::to_string(rec->updated_at));
     write_json_response(fd, 200, a2a::to_json(card));
 }

@@ -1557,21 +1557,12 @@ if(INDEX_BUILD_TESTS)
     add_executable(unit_route_event
         tests/test_route_event.cpp
         src/event_routing.cpp
-        src/constitution.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
+        src/core/agent_spec.cpp
         src/json.cpp
     )
     target_include_directories(unit_route_event PRIVATE
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_route_event PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
     )
     add_test(NAME unit_route_event COMMAND unit_route_event)
 
@@ -1781,7 +1772,7 @@ if(INDEX_BUILD_TESTS)
         src/a2a/server.cpp
         src/a2a/event_translator.cpp
         src/a2a/sse_reader.cpp
-        src/constitution.cpp
+        src/core/agent_spec.cpp
         src/api_client.cpp
         src/circuit_breaker.cpp
         src/metrics.cpp
