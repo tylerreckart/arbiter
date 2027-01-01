@@ -639,3 +639,250 @@ TEST_CASE("harness dummy key short-circuits without ARBITER_OFFLINE") {
     if (prev) ::setenv("ARBITER_OFFLINE", prev, 1);
 }
 
+TEST_CASE("build_body_openai serializes native tools, assistant tool_calls, and tool results") {
+    using arbiter::ApiClient;
+    using arbiter::ApiRequest;
+    using arbiter::Message;
+    using arbiter::ToolCall;
+    using arbiter::ToolDefinition;
+    using arbiter::json_parse;
+    using arbiter::provider_for;
+
+    ApiRequest req;
+    req.model = "openrouter/openai/gpt-4o-mini";
+    req.tools = {
+        ToolDefinition{
+            "read_file",
+            "Read a file from the workspace",
+            R"({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]})",
+        },
+    };
+    req.tool_choice = "auto";
+
+    Message u;
+    u.role = "user";
+    u.content = "read README.md";
+
+    Message a;
+    a.role = "assistant";
+    a.tool_calls = {ToolCall{"call_1", "read_file", R"({"path":"README.md"})"}};
+
+    Message tr;
+    tr.role = "tool";
+    tr.tool_call_id = "call_1";
+    tr.tool_name = "read_file";
+    tr.content = "# Arbiter";
+
+    req.messages = {u, a, tr};
+
+    const auto& prov = provider_for(req.model);
+    auto root = json_parse(ApiClient::build_body_openai(prov, req, /*streaming=*/false));
+    REQUIRE(root);
+    CHECK(root->get_string("tool_choice") == "auto");
+
+    auto tools = root->get("tools");
+    REQUIRE(tools);
+    REQUIRE(tools->is_array());
+    REQUIRE(tools->as_array().size() == 1);
+    auto t0 = tools->as_array()[0];
+    CHECK(t0->get_string("type") == "function");
+    auto fn = t0->get("function");
+    REQUIRE(fn);
+    CHECK(fn->get_string("name") == "read_file");
+    CHECK(fn->get_string("description") == "Read a file from the workspace");
+    CHECK(fn->get("parameters")->get_string("type") == "object");
+
+    auto msgs = root->get("messages");
+    REQUIRE(msgs);
+    REQUIRE(msgs->as_array().size() == 3);
+    auto asst = msgs->as_array()[1];
+    CHECK(asst->get_string("role") == "assistant");
+    CHECK(asst->get("content")->is_null());
+    auto tcs = asst->get("tool_calls");
+    REQUIRE(tcs);
+    REQUIRE(tcs->as_array().size() == 1);
+    CHECK(tcs->as_array()[0]->get_string("id") == "call_1");
+    CHECK(tcs->as_array()[0]->get("function")->get_string("name") == "read_file");
+    CHECK(tcs->as_array()[0]->get("function")->get_string("arguments") == R"({"path":"README.md"})");
+
+    auto tmsg = msgs->as_array()[2];
+    CHECK(tmsg->get_string("role") == "tool");
+    CHECK(tmsg->get_string("tool_call_id") == "call_1");
+    CHECK(tmsg->get_string("content") == "# Arbiter");
+}
+
+TEST_CASE("parse_body_openai and parse_sse_stream decode native OpenAI tool_calls") {
+    using arbiter::ApiClient;
+    using arbiter::Provider;
+
+    const std::string body = R"({
+        "model": "openai/gpt-4o-mini",
+        "choices": [{
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_abc",
+                    "type": "function",
+                    "function": {"name": "exec", "arguments": "{\"command\":\"ls\"}"}
+                }]
+            }
+        }],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 7}
+    })";
+    auto resp = ApiClient::parse_body_openai(body);
+    REQUIRE(resp.ok);
+    CHECK(resp.had_tool_calls);
+    REQUIRE(resp.tool_calls.size() == 1);
+    CHECK(resp.tool_calls[0].id == "call_abc");
+    CHECK(resp.tool_calls[0].name == "exec");
+    CHECK(resp.tool_calls[0].arguments == R"({"command":"ls"})");
+
+    // Streaming fragmented arguments across two concurrent tool_calls slots.
+    const std::string sse =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Checking...\"},\"finish_reason\":null}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]},\"finish_reason\":null}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        "data: [DONE]\n\n";
+    std::string streamed;
+    auto sresp = ApiClient::parse_sse_stream(
+        Provider::FORMAT_OPENAI_CHAT, sse,
+        [&](const std::string& d) { streamed += d; });
+    REQUIRE(sresp.ok);
+    CHECK(streamed == "Checking...");
+    CHECK(sresp.content == "Checking...");
+    CHECK(sresp.stop_reason == "tool_calls");
+    CHECK(sresp.had_tool_calls);
+    REQUIRE(sresp.tool_calls.size() == 2);
+    CHECK(sresp.tool_calls[0].id == "call_0");
+    CHECK(sresp.tool_calls[0].name == "read_file");
+    CHECK(sresp.tool_calls[0].arguments == R"({"path":"a.txt"})");
+    CHECK(sresp.tool_calls[1].id == "call_1");
+    CHECK(sresp.tool_calls[1].name == "list_files");
+    CHECK(sresp.tool_calls[1].arguments == "{}");
+}
+
+TEST_CASE("Anthropic body, response, and SSE stream support native tool_use and tool_result") {
+    using arbiter::ApiClient;
+    using arbiter::ApiRequest;
+    using arbiter::Message;
+    using arbiter::Provider;
+    using arbiter::ToolCall;
+    using arbiter::ToolDefinition;
+    using arbiter::json_parse;
+
+    ApiRequest req;
+    req.model = "claude-sonnet-4-6";
+    req.tools = {ToolDefinition{"read_file", "Read a file", R"({"type":"object","properties":{"path":{"type":"string"}}})"}};
+    req.tool_choice = "required";
+
+    Message u; u.role = "user"; u.content = "inspect";
+    Message a; a.role = "assistant";
+    a.tool_calls = {
+        ToolCall{"toolu_1", "read_file", R"({"path":"a"})"},
+        ToolCall{"toolu_2", "read_file", R"({"path":"b"})"},
+    };
+    Message r1; r1.role = "tool"; r1.tool_call_id = "toolu_1"; r1.content = "alpha";
+    Message r2; r2.role = "tool"; r2.tool_call_id = "toolu_2"; r2.content = "ERR: missing"; r2.tool_is_error = true;
+    req.messages = {u, a, r1, r2};
+
+    auto root = json_parse(ApiClient::build_body_anthropic(req, /*streaming=*/false));
+    REQUIRE(root);
+    CHECK(root->get("tool_choice")->get_string("type") == "any");
+    CHECK(root->get("tools")->as_array()[0]->get_string("name") == "read_file");
+
+    // Consecutive tool results must merge into a single Anthropic "user" message.
+    auto msgs = root->get("messages")->as_array();
+    REQUIRE(msgs.size() == 3);
+    CHECK(msgs[1]->get_string("role") == "assistant");
+    CHECK(msgs[1]->get("content")->as_array().size() == 2);
+    CHECK(msgs[1]->get("content")->as_array()[0]->get_string("type") == "tool_use");
+    CHECK(msgs[2]->get_string("role") == "user");
+    auto res_blocks = msgs[2]->get("content")->as_array();
+    REQUIRE(res_blocks.size() == 2);
+    CHECK(res_blocks[0]->get_string("type") == "tool_result");
+    CHECK(res_blocks[0]->get_string("tool_use_id") == "toolu_1");
+    CHECK(res_blocks[1]->get_bool("is_error") == true);
+
+    const std::string body = R"({
+        "content": [
+            {"type": "text", "text": "Reading now."},
+            {"type": "tool_use", "id": "toolu_9", "name": "read_file", "input": {"path": "x.cpp"}}
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 5, "output_tokens": 4}
+    })";
+    auto parsed = ApiClient::parse_body_anthropic(body);
+    REQUIRE(parsed.ok);
+    CHECK(parsed.content == "Reading now.");
+    REQUIRE(parsed.tool_calls.size() == 1);
+    CHECK(parsed.tool_calls[0].id == "toolu_9");
+    CHECK(parsed.tool_calls[0].name == "read_file");
+    CHECK(json_parse(parsed.tool_calls[0].arguments)->get_string("path") == "x.cpp");
+
+    const std::string sse =
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s\",\"name\":\"exec\",\"input\":{}}}\n\n"
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\"}}\n\n"
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"pwd\\\"}\"}}\n\n"
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n";
+    auto sresp = ApiClient::parse_sse_stream(Provider::FORMAT_ANTHROPIC, sse);
+    REQUIRE(sresp.ok);
+    REQUIRE(sresp.tool_calls.size() == 1);
+    CHECK(sresp.tool_calls[0].id == "toolu_s");
+    CHECK(sresp.tool_calls[0].name == "exec");
+    CHECK(sresp.tool_calls[0].arguments == R"({"command":"pwd"})");
+}
+
+TEST_CASE("Gemini body, response, and SSE stream support native functionCall and functionResponse") {
+    using arbiter::ApiClient;
+    using arbiter::ApiRequest;
+    using arbiter::Message;
+    using arbiter::Provider;
+    using arbiter::ToolCall;
+    using arbiter::ToolDefinition;
+    using arbiter::json_parse;
+
+    ApiRequest req;
+    req.model = "gemini-2.5-flash";
+    req.tools = {ToolDefinition{"read_file", "Read a file", R"({"type":"object","properties":{"path":{"type":"string"}}})"}};
+    Message u; u.role = "user"; u.content = "read";
+    Message a; a.role = "assistant"; a.tool_calls = {ToolCall{"g0", "read_file", R"({"path":"f.txt"})"}};
+    Message r; r.role = "tool"; r.tool_call_id = "g0"; r.tool_name = "read_file"; r.content = "hello";
+    req.messages = {u, a, r};
+
+    auto root = json_parse(ApiClient::build_body_gemini(req));
+    REQUIRE(root);
+    auto decls = root->get("tools")->as_array()[0]->get("functionDeclarations")->as_array();
+    REQUIRE(decls.size() == 1);
+    CHECK(decls[0]->get_string("name") == "read_file");
+    auto contents = root->get("contents")->as_array();
+    REQUIRE(contents.size() == 3);
+    CHECK(contents[1]->get("parts")->as_array()[0]->get("functionCall")->get_string("name") == "read_file");
+    CHECK(contents[2]->get("parts")->as_array()[0]->get("functionResponse")->get_string("name") == "read_file");
+
+    const std::string body = R"({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {
+                "role": "model",
+                "parts": [{"functionCall": {"name": "read_file", "args": {"path": "f.txt"}}}]
+            }
+        }]
+    })";
+    auto parsed = ApiClient::parse_body_gemini(body);
+    REQUIRE(parsed.ok);
+    REQUIRE(parsed.tool_calls.size() == 1);
+    CHECK(parsed.tool_calls[0].name == "read_file");
+    CHECK(json_parse(parsed.tool_calls[0].arguments)->get_string("path") == "f.txt");
+
+    const std::string sse =
+        "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\","
+        "\"parts\":[{\"functionCall\":{\"name\":\"read_file\",\"args\":{\"path\":\"f.txt\"}}}]}}]}\n\n";
+    auto sresp = ApiClient::parse_sse_stream(Provider::FORMAT_GEMINI, sse);
+    REQUIRE(sresp.ok);
+    REQUIRE(sresp.tool_calls.size() == 1);
+    CHECK(sresp.tool_calls[0].name == "read_file");
+}
+

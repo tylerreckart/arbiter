@@ -103,8 +103,23 @@ struct ToolTraceEntry {
     std::string result_preview;
 };
 
+// Native provider JSON tool schema definition sent on ApiRequest::tools.
+struct ToolDefinition {
+    std::string name;             // tool identifier, e.g. "read_file"
+    std::string description;      // concise description for the model
+    std::string parameters_json;  // JSON Schema object string; empty -> {}
+};
+
+// Native provider JSON tool call emitted by an assistant turn and echoed back
+// on assistant Message::tool_calls when returning tool results.
+struct ToolCall {
+    std::string id;         // provider call id (e.g. "call_...", "toolu_...")
+    std::string name;       // tool name
+    std::string arguments;  // raw JSON arguments string
+};
+
 struct Message {
-    std::string role;                // "user" | "assistant"
+    std::string role;                // "user" | "assistant" | "tool"
 
     // Two representations.  When `parts` is non-empty, it is authoritative
     // and `content` is ignored — body builders walk parts to emit each
@@ -114,6 +129,16 @@ struct Message {
     // unchanged while allowing new code to attach images.
     std::string content;
     std::vector<ContentPart> parts;
+
+    // Native tool calling:
+    // - On role == "assistant": tool calls requested by the model.
+    // - On role == "tool": tool_call_id links back to the assistant ToolCall,
+    //   tool_name names the tool (required by Gemini functionResponse), and
+    //   tool_is_error marks failed invocations (Anthropic tool_result).
+    std::vector<ToolCall> tool_calls;
+    std::string tool_call_id;
+    std::string tool_name;
+    bool        tool_is_error = false;
 
     // Finished tool rows that followed this assistant turn in the TUI.
     // Populated by the REPL after /cmd dispatch; ignored by API body builders.
@@ -159,11 +184,17 @@ struct ApiRequest {
     // response. Neither field is sent to Ollama.
     std::string reasoning_effort;
     bool reasoning_exclude = false;
+    // Native provider JSON tool definitions. Omitted from wire JSON when empty.
+    std::vector<ToolDefinition> tools;
+    // Optional tool selection policy: "" (omit), "auto", "none", or "required".
+    std::string tool_choice;
 };
 
 struct ApiResponse {
     bool ok = false;
     std::string content;             // extracted text
+    std::vector<ToolCall> tool_calls; // native provider tool calls
+    [[nodiscard]] bool has_tool_calls() const { return !tool_calls.empty(); }
     int input_tokens = 0;
     int output_tokens = 0;
     int cache_read_tokens = 0;       // prompt cache hits (Anthropic only)
@@ -356,9 +387,15 @@ public:
                                             const ApiRequest& req, bool streaming);
     static std::string build_body_gemini   (const ApiRequest& req);
 
-    // Public so tests can lock logprob / served-model / cost parsing without
-    // a socket. The wire path is still the only production caller.
-    static ApiResponse parse_body_openai(const std::string& body);
+    // Public so tests can lock logprob / served-model / cost / native tool
+    // parsing without a socket. The wire path is still the only production caller.
+    static ApiResponse parse_body_openai   (const std::string& body);
+    static ApiResponse parse_body_anthropic(const std::string& body);
+    static ApiResponse parse_body_gemini   (const std::string& body);
+    static ApiResponse parse_sse_stream    (Provider::Format fmt,
+                                            const std::string& sse_payload,
+                                            StreamCallback cb = nullptr,
+                                            ReasoningCallback reasoning_cb = nullptr);
 
     // Connection slot — one per active provider.  Public so free-function
     // wire helpers (conn_send / conn_recv in api_client.cpp) can operate on
@@ -512,11 +549,6 @@ private:
     std::string read_response(Conn& c);
     ApiResponse read_streaming_response(Conn& c, StreamCallback cb,
                                          Provider::Format fmt);
-
-    // Format-specific response parsers (kept private — they own the
-    // ApiResponse construction and aren't used outside the wire path).
-    static ApiResponse parse_body_anthropic(const std::string& body);
-    static ApiResponse parse_body_gemini   (const std::string& body);
 };
 
 } // namespace arbiter

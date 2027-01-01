@@ -40,19 +40,60 @@ std::vector<ToolTraceEntry> tool_trace_from_json(const JsonValue* arr) {
     return out;
 }
 
+std::shared_ptr<JsonValue> tool_calls_to_json(
+    const std::vector<ToolCall>& calls) {
+    auto arr = jarr();
+    for (const auto& tc : calls) {
+        auto obj = jobj();
+        auto& m = obj->as_object_mut();
+        m["id"] = jstr(tc.id);
+        m["name"] = jstr(tc.name);
+        m["arguments"] = jstr(tc.arguments);
+        arr->as_array_mut().push_back(obj);
+    }
+    return arr;
+}
+
+std::vector<ToolCall> tool_calls_from_json(const JsonValue* arr) {
+    std::vector<ToolCall> out;
+    if (!arr || !arr->is_array()) return out;
+    for (const auto& v : arr->as_array()) {
+        if (!v || !v->is_object()) continue;
+        ToolCall tc;
+        tc.id = v->get_string("id");
+        tc.name = v->get_string("name");
+        tc.arguments = v->get_string("arguments");
+        if (!tc.name.empty()) out.push_back(std::move(tc));
+    }
+    return out;
+}
+
 } // namespace
 
 std::string encode_messages_json(const std::vector<Message>& msgs) {
     auto arr = jarr();
     for (const auto& m : msgs) {
         auto obj = jobj();
-        obj->as_object_mut()["role"]    = jstr(m.role);
-        obj->as_object_mut()["content"] = jstr(m.content);
+        auto& om = obj->as_object_mut();
+        om["role"]    = jstr(m.role);
+        om["content"] = jstr(m.content);
         if (!m.thinking.empty()) {
-            obj->as_object_mut()["thinking"] = jstr(m.thinking);
+            om["thinking"] = jstr(m.thinking);
+        }
+        if (!m.tool_calls.empty()) {
+            om["tool_calls"] = tool_calls_to_json(m.tool_calls);
+        }
+        if (!m.tool_call_id.empty()) {
+            om["tool_call_id"] = jstr(m.tool_call_id);
+        }
+        if (!m.tool_name.empty()) {
+            om["tool_name"] = jstr(m.tool_name);
+        }
+        if (m.tool_is_error) {
+            om["tool_is_error"] = jbool(true);
         }
         if (!m.tool_trace.empty()) {
-            obj->as_object_mut()["tool_trace"] = tool_trace_to_json(m.tool_trace);
+            om["tool_trace"] = tool_trace_to_json(m.tool_trace);
         }
         arr->as_array_mut().push_back(obj);
     }
@@ -78,6 +119,10 @@ std::vector<Message> decode_messages_json(const std::string& json) {
             msg.role = v->get_string("role");
             msg.content = v->get_string("content");
             msg.thinking = v->get_string("thinking");
+            msg.tool_calls = tool_calls_from_json(v->get("tool_calls").get());
+            msg.tool_call_id = v->get_string("tool_call_id");
+            msg.tool_name = v->get_string("tool_name");
+            msg.tool_is_error = v->get_bool("tool_is_error", false);
             msg.tool_trace = tool_trace_from_json(v->get("tool_trace").get());
             out.push_back(std::move(msg));
         }
