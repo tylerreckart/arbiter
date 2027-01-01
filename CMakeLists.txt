@@ -498,6 +498,48 @@ target_link_libraries(arbiter-embed-bench PRIVATE
 )
 arbiter_link_onnxruntime(arbiter-embed-bench)
 
+# --- Minimal v2 core static library -----------------------------------------
+# Clean-break v2 runtime: native JSON tool calling, latency-first intent
+# routing, capability-attenuated JIT agent synthesis, and reconcile ΔS waves.
+# Zero dependency on legacy constitutions, advisor gates, presence, or Writ DSL.
+add_library(arbiter_core STATIC
+    src/core/agent_spec.cpp
+    src/core/tool_registry.cpp
+    src/core/builtin_tools.cpp
+    src/core/jit_synthesizer.cpp
+    src/core/runtime.cpp
+    src/api_client.cpp
+    src/circuit_breaker.cpp
+    src/metrics.cpp
+    src/message_codec.cpp
+    src/intent.cpp
+    src/intent_route.cpp
+    src/embed_route.cpp
+    ${ARBITER_EMBED_ONNX_SOURCE}
+    src/decision.cpp
+    src/reconcile.cpp
+    src/commands.cpp
+    src/ssrf_guard.cpp
+    src/workspace_root.cpp
+    src/workspace_map.cpp
+    src/json.cpp
+    src/logger.cpp
+)
+target_include_directories(arbiter_core PUBLIC
+    ${CMAKE_SOURCE_DIR}/include
+    ${OPENSSL_INCLUDE_DIR}
+)
+target_link_libraries(arbiter_core PUBLIC
+    Threads::Threads
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    CURL::libcurl
+)
+if(OPENSSL_USE_STATIC_LIBS)
+    target_link_libraries(arbiter_core PUBLIC ZLIB::ZLIB)
+endif()
+arbiter_link_onnxruntime(arbiter_core)
+
 # --- Tests ---
 # PTY-based integration tests that drive the real `arbiter` binary through
 # a pseudo-terminal.  Enabled by default; disable with -DINDEX_BUILD_TESTS=OFF
@@ -2148,6 +2190,30 @@ if(INDEX_BUILD_TESTS)
         Threads::Threads
     )
     add_test(NAME unit_remote_http COMMAND unit_remote_http)
+
+    # Minimal v2 core: AgentSpec, fail-closed ToolRegistry, native JSON tool
+    # loop, capability-attenuated JIT spawning, intent dispatch, and reconcile.
+    add_executable(unit_core_v2
+        tests/test_core_v2.cpp
+    )
+    target_include_directories(unit_core_v2 PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/third_party/doctest
+    )
+    target_link_libraries(unit_core_v2 PRIVATE
+        arbiter_core
+    )
+    if(APPLE)
+        set_target_properties(unit_core_v2 PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH "@loader_path")
+    else()
+        set_target_properties(unit_core_v2 PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH "$ORIGIN")
+    endif()
+    arbiter_stage_onnxruntime(unit_core_v2)
+    add_test(NAME unit_core_v2 COMMAND unit_core_v2)
 
     # tui_design.cpp includes themes_data.h — wire every unit target that
     # compiles it to the embed generator (same header as the main binary).

@@ -1,0 +1,618 @@
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+
+#include "core/agent_spec.h"
+#include "core/builtin_tools.h"
+#include "core/jit_synthesizer.h"
+#include "core/runtime.h"
+#include "core/tool_registry.h"
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace arbiter;
+using namespace arbiter::core;
+
+namespace {
+
+struct TempWorkspace {
+    fs::path path;
+    TempWorkspace() {
+        auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = fs::temp_directory_path() / ("arbiter_v2_test_" + std::to_string(stamp));
+        fs::create_directories(path);
+    }
+    ~TempWorkspace() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+    std::string str() const { return path.string(); }
+};
+
+} // namespace
+
+TEST_CASE("AgentSpec v2 JSON round-trip, fail-closed tools, and clean-break rejection") {
+    AgentSpec spec;
+    spec.id = "coder";
+    spec.description = "Writes and tests code";
+    spec.model = "openrouter/openai/gpt-4o-mini";
+    spec.instructions = "Keep edits small.";
+    spec.tools = {"read_file", "write_file"};
+    spec.routing_examples = {"fix this bug", "write tests"};
+    spec.event_types = {"git.*"};
+    spec.max_tokens = 2048;
+    spec.max_turns = 6;
+    spec.temperature = 0.1;
+
+    auto restored = AgentSpec::from_json(spec.to_json());
+    CHECK(restored.id == "coder");
+    CHECK(restored.description == "Writes and tests code");
+    CHECK(restored.model == "openrouter/openai/gpt-4o-mini");
+    CHECK(restored.instructions == "Keep edits small.");
+    CHECK(restored.tools == std::vector<std::string>{"read_file", "write_file"});
+    CHECK(restored.routing_examples == std::vector<std::string>{"fix this bug", "write tests"});
+    CHECK(restored.event_types == std::vector<std::string>{"git.*"});
+    CHECK(restored.max_tokens == 2048);
+    CHECK(restored.max_turns == 6);
+    CHECK(restored.temperature == doctest::Approx(0.1));
+
+    // Fail-closed allowlist semantics.
+    AgentSpec empty_tools;
+    empty_tools.id = "plain";
+    CHECK_FALSE(empty_tools.allows_tool("read_file"));
+    CHECK(restored.allows_tool("read_file"));
+    CHECK_FALSE(restored.allows_tool("exec"));
+
+    AgentSpec wildcard;
+    wildcard.id = "all";
+    wildcard.tools = {"*"};
+    CHECK(wildcard.allows_tool("exec"));
+
+    // Clean-break 2.0: legacy v1 constitution keys throw explicitly.
+    CHECK_THROWS_AS(AgentSpec::from_json(R"({"id":"x","rules":["be nice"]})"), std::runtime_error);
+    CHECK_THROWS_AS(AgentSpec::from_json(R"({"id":"x","personality":"gruff"})"), std::runtime_error);
+    CHECK_THROWS_AS(AgentSpec::from_json(R"({"id":"x","advisor":{"model":"m"}})"), std::runtime_error);
+    CHECK_THROWS_AS(AgentSpec::from_json(R"({"version":1,"id":"x"})"), std::runtime_error);
+}
+
+TEST_CASE("attenuate_tools prevents JIT child capability escalation") {
+    const std::vector<std::string> registered = {
+        "read_file", "write_file", "list_files", "exec", "spawn_agent", "spawn_parallel"
+    };
+    const std::vector<std::string> parent = {"read_file", "list_files", "spawn_agent"};
+
+    // Child asks for exec + write_file + read_file -> only read_file survives.
+    auto child = attenuate_tools(parent, {"read_file", "exec", "write_file"}, registered, true);
+    CHECK(child == std::vector<std::string>{"read_file"});
+
+    // Empty request inherits parent's tools, stripping spawn tools at max depth.
+    auto inherited_leaf = attenuate_tools(parent, {}, registered, /*allow_spawn=*/false);
+    CHECK(inherited_leaf == std::vector<std::string>{"read_file", "list_files"});
+
+    // Wildcard parent grants registered tools minus spawn when allow_spawn=false.
+    auto from_wild = attenuate_tools({"*"}, {}, registered, /*allow_spawn=*/false);
+    CHECK(from_wild == std::vector<std::string>{"read_file", "write_file", "list_files", "exec"});
+}
+
+TEST_CASE("ToolRegistry enforces fail-closed allowlists and handles errors safely") {
+    ToolRegistry reg;
+    reg.register_tool(
+        ToolDefinition{"echo", "Echo text", R"({"type":"object","properties":{"text":{"type":"string"}}})"},
+        [](const JsonValue& args, const ToolContext&) -> ToolResult {
+            return {true, "ECHO:" + args.get_string("text"), {}};
+        });
+    reg.register_tool(
+        ToolDefinition{"boom", "Throws", "{}"},
+        [](const JsonValue&, const ToolContext&) -> ToolResult {
+            throw std::runtime_error("kaboom");
+        });
+
+    CHECK(reg.definitions_for({}).empty());
+    REQUIRE(reg.definitions_for({"echo"}).size() == 1);
+    CHECK(reg.definitions_for({"echo"})[0].name == "echo");
+    REQUIRE(reg.definitions_for({"*"}).size() == 2);
+    CHECK(reg.definitions_for({"*"})[0].name == "echo");
+    CHECK(reg.definitions_for({"*"})[1].name == "boom");
+
+    ToolContext ctx;
+    auto ok = reg.invoke(ToolCall{"c1", "echo", R"({"text":"hi"})"}, {"echo"}, ctx);
+    CHECK(ok.ok);
+    CHECK(ok.output == "ECHO:hi");
+
+    auto denied = reg.invoke(ToolCall{"c2", "echo", R"({"text":"hi"})"}, {"boom"}, ctx);
+    CHECK_FALSE(denied.ok);
+    CHECK(denied.output.find("not permitted") != std::string::npos);
+
+    auto bad_json = reg.invoke(ToolCall{"c3", "echo", "{not json"}, {"echo"}, ctx);
+    CHECK_FALSE(bad_json.ok);
+    CHECK(bad_json.output.find("invalid JSON") != std::string::npos);
+
+    auto threw = reg.invoke(ToolCall{"c4", "boom", "{}"}, {"boom"}, ctx);
+    CHECK_FALSE(threw.ok);
+    CHECK(threw.output.find("kaboom") != std::string::npos);
+}
+
+TEST_CASE("builtin workspace tools confine reads/writes and respect ConfirmFn") {
+    TempWorkspace ws;
+    ToolRegistry reg;
+    BuiltinToolsConfig cfg;
+    cfg.allow_fetch = false;
+    cfg.exec_invoker = [](const std::string& cmd) { return "SANDBOX:" + cmd; };
+    register_builtin_tools(reg, cfg);
+
+    ToolContext ctx;
+    ctx.workspace_root = ws.str();
+
+    // Write + read + line slicing + list_files.
+    auto w = reg.invoke(
+        ToolCall{"1", "write_file", R"({"path":"sub/hello.txt","content":"line1\nline2\nline3\n"})"},
+        {"*"}, ctx);
+    CHECK(w.ok);
+
+    auto r = reg.invoke(
+        ToolCall{"2", "read_file", R"({"path":"sub/hello.txt","offset":2,"limit":1})"},
+        {"*"}, ctx);
+    CHECK(r.ok);
+    CHECK(r.output.find("line2") != std::string::npos);
+    CHECK(r.output.find("line1") == std::string::npos);
+
+    auto l = reg.invoke(ToolCall{"3", "list_files", "{}"}, {"*"}, ctx);
+    CHECK(l.ok);
+    CHECK(l.output.find("hello.txt") != std::string::npos);
+
+    // Path traversal blocked.
+    auto esc = reg.invoke(ToolCall{"4", "read_file", R"({"path":"../outside.txt"})"}, {"*"}, ctx);
+    CHECK_FALSE(esc.ok);
+    auto abs = reg.invoke(ToolCall{"5", "read_file", R"({"path":"/etc/hosts"})"}, {"*"}, ctx);
+    CHECK_FALSE(abs.ok);
+
+    // ConfirmFn blocks write and exec when declined.
+    ctx.confirm = [](const ConfirmRequest&) { return false; };
+    auto declined_w = reg.invoke(
+        ToolCall{"6", "write_file", R"({"path":"nope.txt","content":"x"})"},
+        {"*"}, ctx);
+    CHECK_FALSE(declined_w.ok);
+    CHECK_FALSE(fs::exists(ws.path / "nope.txt"));
+
+    auto declined_e = reg.invoke(ToolCall{"7", "exec", R"({"command":"echo hi"})"}, {"*"}, ctx);
+    CHECK_FALSE(declined_e.ok);
+
+    ctx.confirm = [](const ConfirmRequest&) { return true; };
+    auto ok_e = reg.invoke(ToolCall{"8", "exec", R"({"command":"echo hi"})"}, {"*"}, ctx);
+    CHECK(ok_e.ok);
+    CHECK(ok_e.output == "SANDBOX:echo hi");
+}
+
+TEST_CASE("CoreRuntime::run_turn executes multi-step native JSON tool loop and streaming") {
+    TempWorkspace ws;
+    ApiClient client({});
+    ToolRegistry reg;
+    BuiltinToolsConfig bcfg;
+    bcfg.allow_fetch = false;
+    bcfg.allow_host_exec = false;
+    register_builtin_tools(reg, bcfg);
+
+    int call_num = 0;
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool streaming, const StreamCallback* on_delta) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            r.input_tokens = 20;
+            r.output_tokens = 10;
+            if (call_num == 0) {
+                CHECK(req.system_prompt.empty());  // no hidden prompt bloat!
+                REQUIRE(req.tools.size() == 2);
+                r.tool_calls = {
+                    ToolCall{"call_w", "write_file", R"({"path":"note.txt","content":"v2 core works"})"},
+                    ToolCall{"call_r", "read_file", R"({"path":"note.txt"})"},
+                };
+                r.had_tool_calls = true;
+            } else {
+                // Verify assistant tool_calls + two tool result messages arrived.
+                REQUIRE(req.messages.size() == 4);
+                CHECK(req.messages[1].role == "assistant");
+                CHECK(req.messages[1].tool_calls.size() == 2);
+                CHECK(req.messages[2].role == "tool");
+                CHECK(req.messages[2].tool_call_id == "call_w");
+                CHECK(req.messages[3].role == "tool");
+                CHECK(req.messages[3].tool_call_id == "call_r");
+                CHECK(req.messages[3].content.find("v2 core works") != std::string::npos);
+
+                r.content = "Verified: v2 core works";
+                if (streaming && on_delta && *on_delta) {
+                    (*on_delta)("Verified: ");
+                    (*on_delta)("v2 core works");
+                }
+            }
+            ++call_num;
+            return r;
+        });
+
+    JitConfig jcfg;
+    jcfg.default_model = "openrouter/openai/gpt-4o-mini";
+    CoreRuntime rt(client, std::move(reg), jcfg);
+
+    AgentSpec spec;
+    spec.id = "worker";
+    spec.model = "openrouter/openai/gpt-4o-mini";
+    spec.tools = {"read_file", "write_file"};
+
+    std::vector<Message> history;
+    std::string streamed;
+    std::vector<RuntimeEvent::Kind> kinds;
+    TurnOptions opts;
+    opts.workspace_root = ws.str();
+    opts.stream = true;
+    opts.on_text_delta = [&](const std::string& d) { streamed += d; };
+    opts.on_event = [&](const RuntimeEvent& ev) { kinds.push_back(ev.kind); };
+
+    auto res = rt.run_turn(spec, history, "create and verify note.txt", opts);
+    REQUIRE(res.ok);
+    CHECK(res.content == "Verified: v2 core works");
+    CHECK(streamed == "Verified: v2 core works");
+    CHECK(res.turns_used == 2);
+    CHECK(res.tool_calls_executed == 2);
+    CHECK(res.input_tokens == 40);
+    CHECK(res.output_tokens == 20);
+    CHECK_FALSE(res.budget_exhausted);
+    CHECK(history.size() == 5);  // user, asst(tools), tool, tool, asst(final)
+    CHECK(std::find(kinds.begin(), kinds.end(), RuntimeEvent::Kind::ToolStart) != kinds.end());
+    CHECK(std::find(kinds.begin(), kinds.end(), RuntimeEvent::Kind::ToolEnd) != kinds.end());
+}
+
+TEST_CASE("CoreRuntime::run_turn handles turn budget exhaustion and cancellation") {
+    ApiClient client({});
+    ToolRegistry reg;
+    reg.register_tool(
+        ToolDefinition{"ping", "Ping", "{}"},
+        [](const JsonValue&, const ToolContext&) -> ToolResult { return {true, "pong", {}}; });
+
+    int calls = 0;
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            if (calls++ == 0) {
+                CHECK_FALSE(req.tools.empty());
+                r.tool_calls = {ToolCall{"c1", "ping", "{}"}};
+            } else {
+                // Final synthesis call strips tools so the model finishes cleanly.
+                CHECK(req.tools.empty());
+                r.content = "Done after budget";
+            }
+            return r;
+        });
+
+    CoreRuntime rt(client, std::move(reg));
+    AgentSpec spec;
+    spec.id = "capped";
+    spec.model = "openrouter/openai/gpt-4o-mini";
+    spec.tools = {"ping"};
+    spec.max_turns = 1;
+
+    std::vector<Message> hist;
+    auto res = rt.run_turn(spec, hist, "loop forever");
+    REQUIRE(res.ok);
+    CHECK(res.budget_exhausted);
+    CHECK(res.content == "Done after budget");
+    CHECK(res.turns_used == 2);
+    CHECK(res.tool_calls_executed == 1);
+
+    // Pre-cancelled CancelToken aborts immediately without touching transport.
+    auto tok = std::make_shared<CancelToken>();
+    tok->request_cancel();
+    TurnOptions copts;
+    copts.cancel = tok;
+    int before = calls;
+    auto cres = rt.run_turn(spec, hist, "should not run", copts);
+    CHECK_FALSE(cres.ok);
+    CHECK(cres.error_type == "cancelled");
+    CHECK(calls == before);
+}
+
+TEST_CASE("JIT spawn_agent and spawn_parallel attenuate capabilities and enforce depth") {
+    ApiClient client({});
+    ToolRegistry reg;
+    reg.register_tool(
+        ToolDefinition{"read_file", "Read", "{}"},
+        [](const JsonValue&, const ToolContext&) -> ToolResult { return {true, "file-data", {}}; });
+    reg.register_tool(
+        ToolDefinition{"exec", "Exec", "{}"},
+        [](const JsonValue&, const ToolContext&) -> ToolResult { return {true, "ran", {}}; });
+
+    std::mutex mu;
+    std::vector<std::vector<std::string>> child_tool_lists;
+
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            const std::string& first = req.messages.front().content;
+            if (first == "delegate-test") {
+                if (req.messages.size() == 1) {
+                    // Parent asks child for BOTH read_file AND exec (parent does NOT have exec!).
+                    r.tool_calls = {ToolCall{
+                        "sp1", "spawn_agent",
+                        R"({"task":"subtask-1","tools":["read_file","exec"]})",
+                    }};
+                } else {
+                    r.content = "Parent got: " + req.messages.back().content;
+                }
+            } else if (first == "subtask-1") {
+                std::vector<std::string> names;
+                for (const auto& t : req.tools) names.push_back(t.name);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    child_tool_lists.push_back(names);
+                }
+                r.content = "child-1-ok";
+            } else if (first == "parallel-test") {
+                if (req.messages.size() == 1) {
+                    r.tool_calls = {ToolCall{
+                        "sp2", "spawn_parallel",
+                        R"({"tasks":[{"task":"p-a","tools":["read_file"]},{"task":"p-b","tools":["read_file"]}]})",
+                    }};
+                } else {
+                    r.content = req.messages.back().content;
+                }
+            } else {
+                r.content = "done:" + first;
+            }
+            return r;
+        });
+
+    JitConfig jcfg;
+    jcfg.default_model = "openrouter/openai/gpt-4o-mini";
+    jcfg.max_depth = 1;
+    CoreRuntime rt(client, std::move(reg), jcfg);
+
+    AgentSpec parent;
+    parent.id = "lead";
+    parent.model = "openrouter/openai/gpt-4o-mini";
+    parent.tools = {"read_file", "spawn_agent", "spawn_parallel"};
+
+    int spawned = 0;
+    int torn_down = 0;
+    TurnOptions opts;
+    opts.on_event = [&](const RuntimeEvent& ev) {
+        if (ev.kind == RuntimeEvent::Kind::AgentSpawned) ++spawned;
+        if (ev.kind == RuntimeEvent::Kind::AgentTeardown) ++torn_down;
+    };
+
+    auto res = rt.run_ephemeral(parent, "delegate-test", opts);
+    REQUIRE(res.ok);
+    CHECK(res.content == "Parent got: child-1-ok");
+    CHECK(spawned == 2);    // parent + child
+    CHECK(torn_down == 2);  // both torn down cleanly
+    REQUIRE(child_tool_lists.size() == 1);
+    // Child MUST NOT have received "exec" or "spawn_agent" (depth cap = 1).
+    CHECK(child_tool_lists[0] == std::vector<std::string>{"read_file"});
+
+    // Parallel fan-out via native spawn_parallel tool.
+    auto pres = rt.run_ephemeral(parent, "parallel-test", opts);
+    REQUIRE(pres.ok);
+    auto arr = json_parse(pres.content);
+    REQUIRE(arr);
+    REQUIRE(arr->is_array());
+    REQUIRE(arr->as_array().size() == 2);
+    CHECK(arr->as_array()[0]->get_string("output") == "done:p-a");
+    CHECK(arr->as_array()[1]->get_string("output") == "done:p-b");
+}
+
+TEST_CASE("CoreRuntime::dispatch routes intents and synthesizes JIT agents with model tiers") {
+    ApiClient client({});
+    ToolRegistry reg;
+    BuiltinToolsConfig bcfg;
+    bcfg.allow_fetch = true;
+    bcfg.allow_host_exec = true;
+    register_builtin_tools(reg, bcfg);
+
+    std::string seen_model;
+    std::vector<std::string> seen_tools;
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            seen_model = req.model;
+            seen_tools.clear();
+            for (const auto& t : req.tools) seen_tools.push_back(t.name);
+            ApiResponse r;
+            r.ok = true;
+            r.content = "answered";
+            return r;
+        });
+
+    JitConfig jcfg;
+    jcfg.default_model = "openrouter/openai/gpt-4o-mini";
+    jcfg.cheap_model = "openrouter/openai/gpt-4o-mini";
+    jcfg.strong_model = "openrouter/anthropic/claude-sonnet-4-6";
+
+    IntentConfig icfg;
+    icfg.mode = "heuristic";
+
+    CoreRuntime rt(client, std::move(reg), jcfg, icfg);
+
+    // Mock local embed router returning "research" with high confidence.
+    rt.set_embed_router([](const DecisionRequest&) -> DecisionResult {
+        DecisionResult d;
+        d.ok = true;
+        d.choice = "research";
+        d.probability = 0.95;
+        d.confidence = 0.92;
+        d.distribution = {{"research", 0.95}, {"code", 0.05}};
+        return d;
+    });
+
+    bool saw_intent_event = false;
+    TurnOptions opts;
+    opts.on_event = [&](const RuntimeEvent& ev) {
+        if (ev.kind == RuntimeEvent::Kind::IntentRouted) saw_intent_event = true;
+    };
+
+    // Zero static profiles registered -> pure JIT synthesis for "research".
+    auto res = rt.dispatch("research how ONNX quantization works", nullptr, "", opts);
+    REQUIRE(res.ok);
+    CHECK(saw_intent_event);
+    CHECK(res.agent_id == "jit-research");
+    // Research JIT worker must NOT receive write_file or exec!
+    CHECK(std::find(seen_tools.begin(), seen_tools.end(), "read_file") != seen_tools.end());
+    CHECK(std::find(seen_tools.begin(), seen_tools.end(), "fetch_url") != seen_tools.end());
+    CHECK(std::find(seen_tools.begin(), seen_tools.end(), "write_file") == seen_tools.end());
+    CHECK(std::find(seen_tools.begin(), seen_tools.end(), "exec") == seen_tools.end());
+
+    // Registering a slim v2 profile lets explicit or routed dispatch use it.
+    AgentSpec custom;
+    custom.id = "reviewer";
+    custom.description = "Reviews diffs";
+    custom.model = "openrouter/anthropic/claude-sonnet-4-6";
+    custom.tools = {"read_file", "list_files"};
+    rt.register_profile(custom);
+
+    std::vector<Message> conv;
+    auto r2 = rt.dispatch("check this diff", &conv, "reviewer");
+    REQUIRE(r2.ok);
+    CHECK(r2.agent_id == "reviewer");
+    CHECK(seen_model == "openrouter/anthropic/claude-sonnet-4-6");
+    CHECK(seen_tools == std::vector<std::string>{"read_file", "list_files"});
+    CHECK(conv.size() == 2);
+}
+
+TEST_CASE("CoreRuntime::reconcile drives JIT waves with native tools and zero constitutions") {
+    TempWorkspace ws;
+    ApiClient client({});
+    ToolRegistry reg;
+    BuiltinToolsConfig bcfg;
+    bcfg.allow_fetch = false;
+    bcfg.allow_host_exec = false;
+    register_builtin_tools(reg, bcfg);
+
+    // Scripted JIT worker uses native write_file tool to satisfy the reconcile clauses.
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            if (req.messages.size() == 1) {
+                r.tool_calls = {ToolCall{
+                    "rc_1", "write_file",
+                    R"({"path":"hello.txt","content":"reconciled by v2 jit"})",
+                }};
+            } else {
+                r.content = "Created hello.txt";
+            }
+            return r;
+        });
+
+    JitConfig jcfg;
+    jcfg.default_model = "openrouter/openai/gpt-4o-mini";
+    CoreRuntime rt(client, std::move(reg), jcfg);
+
+    ReconcileSpec spec;
+    spec.target_state_json = R"({"hello":"reconciled"})";
+    spec.extra_clauses = {
+        StateClause{"c_file", "file.exists", "hello.txt", ""},
+        StateClause{"c_text", "workspace.mentions", "reconciled", ""},
+    };
+    spec.workspace.kind = "path";
+    spec.workspace.root = ws.str();
+    spec.verification.require_tests = false;
+    spec.mode = "ensure";
+    spec.max_waves = 3;
+
+    int jit_spawns = 0;
+    int jit_teardowns = 0;
+    TurnOptions opts;
+    opts.on_event = [&](const RuntimeEvent& ev) {
+        if (ev.kind == RuntimeEvent::Kind::AgentSpawned) ++jit_spawns;
+        if (ev.kind == RuntimeEvent::Kind::AgentTeardown) ++jit_teardowns;
+    };
+
+    auto result = rt.reconcile(spec, {}, opts);
+    CHECK(result.status == "satisfied");
+    CHECK(result.delta.empty());
+    CHECK(result.waves == 1);
+    CHECK(jit_spawns >= 1);
+    CHECK(jit_spawns == jit_teardowns);
+    CHECK(fs::exists(ws.path / "hello.txt"));
+}
+
+TEST_CASE("CoreRuntime handles disallowed tool calls, error teardown, and difficulty model tiers") {
+    ApiClient client({});
+    ToolRegistry reg;
+    reg.register_tool(
+        ToolDefinition{"read_file", "Read", "{}"},
+        [](const JsonValue&, const ToolContext&) -> ToolResult { return {true, "ok", {}}; });
+    reg.register_tool(
+        ToolDefinition{"exec", "Exec", "{}"},
+        [](const JsonValue&, const ToolContext&) -> ToolResult { return {true, "should-not-run", {}}; });
+
+    int step = 0;
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool, const StreamCallback*) -> ApiResponse {
+            ApiResponse r;
+            if (req.messages.front().content == "fail-me") {
+                r.ok = false;
+                r.error = "upstream 500";
+                r.error_type = "server_error";
+                return r;
+            }
+            r.ok = true;
+            if (step++ == 0) {
+                // Model hallucinates a call to a disallowed tool ("exec").
+                r.tool_calls = {ToolCall{"bad_1", "exec", "{}"}};
+            } else {
+                REQUIRE(req.messages.size() == 3);
+                CHECK(req.messages[2].role == "tool");
+                CHECK(req.messages[2].tool_is_error == true);
+                CHECK(req.messages[2].content.find("not permitted") != std::string::npos);
+                r.content = "Recovered after denial";
+            }
+            return r;
+        });
+
+    JitConfig jcfg;
+    jcfg.default_model = "openrouter/openai/gpt-4o-mini";
+    jcfg.cheap_model = "openrouter/openai/gpt-4o-mini";
+    jcfg.strong_model = "openrouter/anthropic/claude-sonnet-4-6";
+    CoreRuntime rt(client, std::move(reg), jcfg);
+
+    AgentSpec ro;
+    ro.id = "ro";
+    ro.model = jcfg.default_model;
+    ro.tools = {"read_file"};
+
+    std::vector<Message> hist;
+    auto res = rt.run_turn(ro, hist, "try exec");
+    REQUIRE(res.ok);
+    CHECK(res.content == "Recovered after denial");
+
+    // Failed run_ephemeral MUST still emit AgentTeardown with ok=false.
+    bool saw_spawn = false;
+    bool saw_teardown = false;
+    bool teardown_ok = true;
+    TurnOptions opts;
+    opts.on_event = [&](const RuntimeEvent& ev) {
+        if (ev.kind == RuntimeEvent::Kind::AgentSpawned) saw_spawn = true;
+        if (ev.kind == RuntimeEvent::Kind::AgentTeardown) {
+            saw_teardown = true;
+            teardown_ok = ev.ok;
+        }
+    };
+    auto fres = rt.run_ephemeral(ro, "fail-me", opts);
+    CHECK_FALSE(fres.ok);
+    CHECK(saw_spawn);
+    CHECK(saw_teardown);
+    CHECK_FALSE(teardown_ok);
+
+    // Difficulty tier selection in synthesize_for_intent.
+    Intent intent;
+    intent.kind = "code";
+    auto cheap_spec = synthesize_for_intent(intent, jcfg, {"read_file", "write_file"}, 0.2, true);
+    auto strong_spec = synthesize_for_intent(intent, jcfg, {"read_file", "write_file"}, 0.9, true);
+    CHECK(cheap_spec.model == jcfg.cheap_model);
+    CHECK(strong_spec.model == jcfg.strong_model);
+}
+
