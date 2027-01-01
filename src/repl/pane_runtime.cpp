@@ -2,10 +2,8 @@
 #include "repl/session_internal.h"
 #include "cli.h"
 #include "cli_helpers.h"
-#include "orchestrator.h"
-#include "agent_conversation.h"
+#include "core/session_runtime.h"
 #include "commands.h"
-#include "constitution.h"
 #include "markdown.h"
 #include "stream_renderer.h"
 #include "render_policy.h"
@@ -82,15 +80,6 @@ void ReplSession::start_pane_thread(Pane& p_ref) {
         pane_ptr->exec_thread = std::thread([this, pane_ptr]() {
             Pane& p = *pane_ptr;
             g_active_pane = &p;
-            // /parallel workers capture this binder by value at spawn time.
-            {
-                const int64_t cid =
-                    parse_conversation_db_id(p.conversation_id);
-                orch.set_worker_pane_binder([pane_ptr, cid]() {
-                    g_active_pane = pane_ptr;
-                    arbiter::set_tool_conversation_tls(cid);
-                });
-            }
             std::string line;
             QueuedCommand queued;
             while (p.cmd_queue.pop(queued)) {
@@ -101,22 +90,11 @@ void ReplSession::start_pane_thread(Pane& p_ref) {
                 p.cmd_queue.set_busy(true);
                 p.turn_running.store(true);
                 p.last_response.clear();
-                // Re-install each turn so a sibling pane that also ran
-                // /parallel can't leave a stale binder in place.
-                {
-                    const int64_t cid =
-                        parse_conversation_db_id(p.conversation_id);
-                    orch.set_worker_pane_binder([pane_ptr, cid]() {
-                        g_active_pane = pane_ptr;
-                        arbiter::set_tool_conversation_tls(cid);
-                    });
-                }
                 if (layout_ptr && &layout_ptr->focused() != &p) {
                     p.activity_unfocused.store(true);
                     p.tui.set_activity_badge(ActivityBadgeKind::Pulse);
                 }
                 {
-                    ConversationScope scope(p.conversation_id);
                     bind_tools_conversation(p.conversation_id);
                     handle_line(p, line, std::move(queued.attachments));
                 }

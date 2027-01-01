@@ -76,8 +76,8 @@ def main() -> None:
         sys.exit("OpenRouter model list was empty")
 
     default = quoted_after(
-        ROOT / "src/orchestrator.cpp",
-        r'keys\.count\("openrouter"\)\)\s*return\s+"([^"]+)"',
+        ROOT / "src/core/cli_runner.cpp",
+        r'default_v2_model\(\)[^}]*return\s+"([^"]+)"',
     )
     wizard = quoted_after(
         ROOT / "src/cli_helpers.cpp",

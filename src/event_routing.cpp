@@ -1,7 +1,7 @@
 // arbiter/src/event_routing.cpp
 
 #include "event_routing.h"
-#include "constitution.h"
+#include "core/agent_spec.h"
 #include "json.h"
 
 #include <cstdio>
@@ -15,6 +15,14 @@
 namespace fs = std::filesystem;
 
 namespace arbiter {
+
+namespace {
+
+std::string file_spec_id(const core::AgentSpec& spec, const std::string& stem) {
+    return !spec.id.empty() ? spec.id : stem;
+}
+
+} // namespace
 
 std::string route_event(
     const std::vector<std::pair<std::string, std::vector<std::string>>>& agents,
@@ -36,18 +44,16 @@ std::string route_event(const std::string& agents_dir,
     for (auto& entry : fs::directory_iterator(agents_dir)) {
         if (entry.path().extension() != ".json") continue;
         try {
-            auto config = Constitution::from_file(entry.path().string());
-            if (config.event_types.empty()) continue;
-            std::string id = file_backed_agent_id(
-                config, entry.path().stem().string());
-            agents.emplace_back(std::move(id), config.event_types);
+            auto spec = core::AgentSpec::from_file(entry.path().string());
+            if (spec.event_types.empty()) continue;
+            std::string id = file_spec_id(spec, entry.path().stem().string());
+            agents.emplace_back(std::move(id), spec.event_types);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "WARN: route_event skip %s: %s\n",
                          entry.path().c_str(), e.what());
         }
     }
-    std::string matched = route_event(agents, event_type);
-    return matched;
+    return route_event(agents, event_type);
 }
 
 std::string file_backed_agent_def_json(const std::string& agents_dir,
@@ -56,9 +62,8 @@ std::string file_backed_agent_def_json(const std::string& agents_dir,
     for (auto& entry : fs::directory_iterator(agents_dir)) {
         if (entry.path().extension() != ".json") continue;
         try {
-            auto config = Constitution::from_file(entry.path().string());
-            if (file_backed_agent_id(config, entry.path().stem().string())
-                != agent_id) {
+            auto spec = core::AgentSpec::from_file(entry.path().string());
+            if (file_spec_id(spec, entry.path().stem().string()) != agent_id) {
                 continue;
             }
             std::ifstream in(entry.path());

@@ -2,10 +2,8 @@
 #include "repl/session_internal.h"
 #include "cli.h"
 #include "cli_helpers.h"
-#include "orchestrator.h"
-#include "agent_conversation.h"
+#include "core/session_runtime.h"
 #include "commands.h"
-#include "constitution.h"
 #include "markdown.h"
 #include "stream_renderer.h"
 #include "render_policy.h"
@@ -161,6 +159,7 @@ bool ReplSession::service_pending_closes() {
                     to_join = std::move(pc.pane->exec_thread);
                 }
                 if (to_join.joinable()) to_join.join();
+                loops.kill_for_output_queue(&pc.pane->output_queue);
                 {
                     std::lock_guard<std::recursive_mutex> lk(layout_mu);
                     bool alive = false;
@@ -260,6 +259,7 @@ void ReplSession::dispatch_chord(char cmd) {
                     std::thread to_join = std::move(victim->exec_thread);
                     lk.unlock();
                     if (to_join.joinable()) to_join.join();
+                    loops.kill_for_output_queue(&victim->output_queue);
                     lk.lock();
                     bool still_alive = false;
                     layout_ptr->for_each_pane([&](Pane& p) {

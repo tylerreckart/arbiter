@@ -2,10 +2,8 @@
 #include "repl/session_internal.h"
 #include "cli.h"
 #include "cli_helpers.h"
-#include "orchestrator.h"
-#include "agent_conversation.h"
+#include "core/session_runtime.h"
 #include "commands.h"
-#include "constitution.h"
 #include "markdown.h"
 #include "stream_renderer.h"
 #include "render_policy.h"
@@ -166,7 +164,10 @@ void ReplSession::run_input_loop() {
                             ctx.empty() ? layout_ptr->focused().current_agent
                                         : ctx;
                         try {
-                            orch.get_agent(agent_id).config_mut().model = item.id;
+                            orch.set_agent_model(agent_id, item.id);
+                            if (layout_ptr->focused().current_agent == agent_id) {
+                                layout_ptr->focused().current_model = item.id;
+                            }
                             const int window = context_window_for_model(item.id);
                             std::string msg = agent_id + " model -> " + item.id
                                 + "  ctx=" + format_context_window(window);
@@ -181,20 +182,13 @@ void ReplSession::run_input_loop() {
                         }
                         refresh_chrome();
                     } else if (purpose == MenuPurpose::Help) {
-                        // Prefer the agent /help corpus when a topic exists;
-                        // otherwise echo the menu row's one-liner.
-                        std::string detail =
-                            orch.execute_slash_command("/help " + item.id,
-                                                       layout_ptr->focused().current_agent);
-                        if (detail.empty()
-                            || detail.find("Unknown help topic") != std::string::npos) {
+                        std::string detail = core::SessionRuntime::help_topic(item.id);
+                        if (detail.empty()) {
                             detail = item.label;
                             if (!item.detail.empty()) {
                                 detail += "  — ";
                                 detail += item.detail;
                             }
-                            detail += "\n  Tip: type the command, or /help "
-                                      + item.id + " for agent reference.";
                         }
                         layout_ptr->focused().output_queue.push_prose_msg(
                             detail, StyleId::System);

@@ -17,7 +17,7 @@
 
 namespace arbiter {
 
-class Orchestrator;
+namespace core { class SessionRuntime; }
 
 struct ConversationEntry {
     std::string id;
@@ -106,14 +106,14 @@ public:
                                     const std::string& prefer_id,
                                     const std::string& folder_id = {});
 
-    bool load(const std::string& id, Orchestrator& orch);
-    void save(const std::string& id, Orchestrator& orch);
+    bool load(const std::string& id, core::SessionRuntime& runtime);
+    void save(const std::string& id, core::SessionRuntime& runtime);
 
     // Marshal a save onto the store's single background thread.
-    void save_async(const std::string& id, Orchestrator& orch);
+    void save_async(const std::string& id, core::SessionRuntime& runtime);
 
     // Mark `id` dirty without immediately queueing a save.
-    void mark_dirty(const std::string& id, Orchestrator& orch);
+    void mark_dirty(const std::string& id, core::SessionRuntime& runtime);
 
     // Blocks until any pending/in-flight autosave has completed.
     void flush();
@@ -137,7 +137,7 @@ public:
                            const std::string& user_msg,
                            const std::string& assistant_msg,
                            const std::string& model,
-                           Orchestrator& orch);
+                           core::SessionRuntime& runtime);
 
     void soft_delete(const std::string& id);
     void purge(const std::string& id);
@@ -193,7 +193,7 @@ private:
         std::string user_msg;
         std::string assistant_msg;
         std::string model;
-        Orchestrator* orch = nullptr;
+        core::SessionRuntime* runtime = nullptr;
     };
     void title_worker_loop();
     void run_title_job(const TitleJob& job);
@@ -215,9 +215,9 @@ private:
     bool stop_ = false;
     bool periodic_due_ = false;
     std::atomic<bool> timer_stop_{false};
-    std::unordered_map<std::string, Orchestrator*> pending_saves_;
+    std::unordered_map<std::string, core::SessionRuntime*> pending_saves_;
     std::unordered_set<std::string> dirty_ids_;
-    Orchestrator* last_orch_ = nullptr;
+    core::SessionRuntime* last_runtime_ = nullptr;
     std::chrono::seconds autosave_interval_{30};
 
     std::thread title_thread_;

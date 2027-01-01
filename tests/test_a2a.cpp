@@ -18,7 +18,7 @@
 #include "a2a/server.h"
 #include "a2a/sse_reader.h"
 #include "a2a/types.h"
-#include "constitution.h"
+#include "core/agent_spec.h"
 #include "json.h"
 
 #include <atomic>
@@ -30,7 +30,7 @@
 // history struct) and arbiter::a2a::Message (protocol struct) collide
 // when both are unqualified; we want the protocol one in this file.
 using namespace arbiter::a2a;
-using arbiter::Constitution;
+using arbiter::core::AgentSpec;
 using arbiter::JsonValue;
 using arbiter::JsonArray;
 using arbiter::JsonObject;
@@ -371,12 +371,12 @@ TEST_CASE("SseReader refuses accumulated data past the event cap") {
 
 // ── 4. Agent-card builder ─────────────────────────────────────────────
 
-TEST_CASE("build_agent_card maps Constitution fields onto AgentCard") {
-    Constitution c;
-    c.name = "researcher";
-    c.role = "research analyst";
-    c.goal = "extract decisions and tradeoffs from technical RFCs";
-    c.capabilities = { "/fetch", "/search", "/mem" };
+TEST_CASE("build_agent_card maps AgentSpec fields onto AgentCard") {
+    AgentSpec c;
+    c.id = "researcher";
+    c.description = "research analyst";
+    c.instructions = "extract decisions and tradeoffs from technical RFCs";
+    c.tools = { "fetch_url", "web_search", "read_file" };
 
     auto card = build_agent_card(c, "researcher",
                                   "https://example.com", "v123");
@@ -388,12 +388,12 @@ TEST_CASE("build_agent_card maps Constitution fields onto AgentCard") {
     CHECK(card.version == "v123");
     CHECK(card.capabilities.streaming);
     CHECK_FALSE(card.capabilities.push_notifications);
-    // chat is always first; per-capability skills follow in order.
+    // chat is always first; per-tool skills follow in order.
     REQUIRE(card.skills.size() >= 4);
     CHECK(card.skills[0].id == "chat");
     CHECK(card.skills[1].id == "fetch-url");
     CHECK(card.skills[2].id == "web-search");
-    CHECK(card.skills[3].id == "memory");
+    CHECK(card.skills[3].id == "read-file");
     REQUIRE(card.security_schemes);
     CHECK(card.preferred_transport.value_or("") == "JSONRPC");
 }
@@ -407,9 +407,9 @@ TEST_CASE("build_well_known_stub has at least one skill (spec requires)") {
 }
 
 TEST_CASE("AgentCard parses back into the same shape") {
-    Constitution c;
-    c.name = "x";
-    c.role = "y";
+    AgentSpec c;
+    c.id = "x";
+    c.description = "y";
     auto card = build_agent_card(c, "x", "https://e.com", "1");
     auto j = to_json(card);
     auto back = agent_card_from_json(*j);

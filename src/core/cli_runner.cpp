@@ -50,7 +50,7 @@ std::vector<AgentSpec> load_agent_specs_dir(const std::string& dir) {
 std::string default_v2_model() {
     std::string env = env_or_empty("ARBITER_DEFAULT_MODEL");
     if (!env.empty()) return env;
-    return "openrouter/anthropic/claude-sonnet-4-6";
+    return "~openai/gpt-sol-latest";
 }
 
 TurnResult run_oneshot_v2(ApiClient& client,

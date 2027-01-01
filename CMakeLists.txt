@@ -195,12 +195,9 @@ set(ARBITER_SOURCES
     src/tui/tty_guard.cpp
     src/tui/confirm_read.cpp
     src/api_client.cpp
-    src/agent.cpp
     src/model_catalog.cpp
     src/model_context.cpp
     src/context_compaction.cpp
-    src/constitution.cpp
-    src/orchestrator.cpp
     src/intent.cpp
     src/decision.cpp
     src/intent_route.cpp
@@ -213,9 +210,7 @@ set(ARBITER_SOURCES
     src/core/jit_synthesizer.cpp
     src/core/runtime.cpp
     src/core/cli_runner.cpp
-    src/advisor_gate.cpp
-    src/advisor.cpp
-    src/presence.cpp
+    src/core/session_runtime.cpp
     src/api/auth.cpp
     src/api/event_logger.cpp
     src/api/http_request.cpp
@@ -515,6 +510,10 @@ add_library(arbiter_core STATIC
     src/core/jit_synthesizer.cpp
     src/core/runtime.cpp
     src/core/cli_runner.cpp
+    src/core/session_runtime.cpp
+    src/context_compaction.cpp
+    src/model_catalog.cpp
+    src/model_context.cpp
     src/api_client.cpp
     src/circuit_breaker.cpp
     src/metrics.cpp
@@ -1122,18 +1121,12 @@ if(INDEX_BUILD_TESTS)
     # holds a ConversationStore reference.
     add_executable(unit_history_sidebar
         tests/test_history_sidebar.cpp
-        tests/orchestrator_session_stub.cpp
         src/tui/history_sidebar.cpp
         src/repl/conversation_store.cpp
         src/repl/conversation_titling.cpp
         src/repl/layout_snapshot.cpp
         src/tenant_store.cpp
         src/atomic_file.cpp
-        src/workspace_root.cpp
-        src/json.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
         src/styled_text.cpp
         src/theme.cpp
         src/tui/tui_design.cpp
@@ -1146,6 +1139,7 @@ if(INDEX_BUILD_TESTS)
         ${SQLite3_INCLUDE_DIRS}
     )
     target_link_libraries(unit_history_sidebar PRIVATE
+        arbiter_core
         Threads::Threads
         CURL::libcurl
         OpenSSL::SSL
@@ -1169,17 +1163,11 @@ if(INDEX_BUILD_TESTS)
     # Orchestrator session methods — see tests/orchestrator_session_stub.cpp.
     add_executable(unit_conversation_store
         tests/test_conversation_store.cpp
-        tests/orchestrator_session_stub.cpp
         src/repl/conversation_store.cpp
         src/repl/conversation_titling.cpp
         src/repl/layout_snapshot.cpp
         src/tenant_store.cpp
         src/atomic_file.cpp
-        src/workspace_root.cpp
-        src/json.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
         src/styled_text.cpp
         src/theme.cpp
         src/tui/tui_design.cpp
@@ -1192,6 +1180,7 @@ if(INDEX_BUILD_TESTS)
         ${SQLite3_INCLUDE_DIRS}
     )
     target_link_libraries(unit_conversation_store PRIVATE
+        arbiter_core
         Threads::Threads
         CURL::libcurl
         OpenSSL::SSL
@@ -1202,17 +1191,11 @@ if(INDEX_BUILD_TESTS)
 
     add_executable(unit_conversation_folders
         tests/test_conversation_folders.cpp
-        tests/orchestrator_session_stub.cpp
         src/repl/conversation_store.cpp
         src/repl/conversation_titling.cpp
         src/repl/layout_snapshot.cpp
         src/tenant_store.cpp
         src/atomic_file.cpp
-        src/workspace_root.cpp
-        src/json.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
         src/styled_text.cpp
         src/theme.cpp
         src/tui/tui_design.cpp
@@ -1225,6 +1208,7 @@ if(INDEX_BUILD_TESTS)
         ${SQLite3_INCLUDE_DIRS}
     )
     target_link_libraries(unit_conversation_folders PRIVATE
+        arbiter_core
         Threads::Threads
         CURL::libcurl
         OpenSSL::SSL
@@ -1233,30 +1217,13 @@ if(INDEX_BUILD_TESTS)
     )
     add_test(NAME unit_conversation_folders COMMAND unit_conversation_folders)
 
-    # --- Autosave tests: exercise save_async/flush against a real (but
-    # network-inert) Orchestrator. Needs ApiClient's real constructor, so
-    # this links api_client.cpp + its own deps — see
-    # tests/orchestrator_constructible_stub.cpp for why that's still far
-    # short of the full orchestrator.cpp dependency chain.
     add_executable(unit_conversation_store_autosave
         tests/test_conversation_store_autosave.cpp
-        tests/orchestrator_constructible_stub.cpp
         src/repl/conversation_store.cpp
         src/repl/conversation_titling.cpp
         src/repl/layout_snapshot.cpp
         src/tenant_store.cpp
         src/atomic_file.cpp
-        src/workspace_root.cpp
-        src/json.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/intent.cpp
-        src/intent_route.cpp
-        src/embed_route.cpp
-        src/embed_onnx_stub.cpp
-        src/decision.cpp
-        src/logger.cpp
         src/styled_text.cpp
         src/theme.cpp
         src/tui/tui_design.cpp
@@ -1269,6 +1236,7 @@ if(INDEX_BUILD_TESTS)
         ${SQLite3_INCLUDE_DIRS}
     )
     target_link_libraries(unit_conversation_store_autosave PRIVATE
+        arbiter_core
         Threads::Threads
         CURL::libcurl
         OpenSSL::SSL
@@ -1557,21 +1525,12 @@ if(INDEX_BUILD_TESTS)
     add_executable(unit_route_event
         tests/test_route_event.cpp
         src/event_routing.cpp
-        src/constitution.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
+        src/core/agent_spec.cpp
         src/json.cpp
     )
     target_include_directories(unit_route_event PRIVATE
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_route_event PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
     )
     add_test(NAME unit_route_event COMMAND unit_route_event)
 
@@ -1781,7 +1740,7 @@ if(INDEX_BUILD_TESTS)
         src/a2a/server.cpp
         src/a2a/event_translator.cpp
         src/a2a/sse_reader.cpp
-        src/constitution.cpp
+        src/core/agent_spec.cpp
         src/api_client.cpp
         src/circuit_breaker.cpp
         src/metrics.cpp
@@ -1816,82 +1775,6 @@ if(INDEX_BUILD_TESTS)
         Threads::Threads
     )
     add_test(NAME unit_a2a_http COMMAND unit_a2a_http)
-
-    # Constitution / prompt composer.  Pins the capability-bundle resolution
-    # and verifies that empty-capabilities still emits the legacy surface
-    # (back-compat for the master orchestrator).
-    add_executable(unit_constitution
-        tests/test_constitution.cpp
-        src/constitution.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-    )
-    target_include_directories(unit_constitution PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_constitution PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-    )
-    add_test(NAME unit_constitution COMMAND unit_constitution)
-
-    # Per-conversation Agent history isolation (ConversationScope / #40).
-    add_executable(unit_agent_conversation
-        tests/test_agent_conversation.cpp
-        src/agent.cpp
-        src/context_compaction.cpp
-        src/model_catalog.cpp
-        src/model_context.cpp
-        src/constitution.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-    )
-    target_include_directories(unit_agent_conversation PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_agent_conversation PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-        Threads::Threads
-    )
-    add_test(NAME unit_agent_conversation COMMAND unit_agent_conversation)
-
-    # Intent reroute history mirror: per-turn RAII + ConversationScope
-    # isolation so concurrent panes cannot clobber restore backups.
-    add_executable(unit_intent_history_mirror
-        tests/test_intent_history_mirror.cpp
-        src/agent.cpp
-        src/context_compaction.cpp
-        src/model_catalog.cpp
-        src/model_context.cpp
-        src/constitution.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-    )
-    target_include_directories(unit_intent_history_mirror PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_intent_history_mirror PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-        Threads::Threads
-    )
-    add_test(NAME unit_intent_history_mirror COMMAND unit_intent_history_mirror)
 
     # Context compaction: model-facing view, cut rules, threshold, session v2.
     add_executable(unit_context_compaction
@@ -1929,101 +1812,6 @@ if(INDEX_BUILD_TESTS)
         ${CMAKE_SOURCE_DIR}/third_party/doctest
     )
     add_test(NAME unit_model_catalog COMMAND unit_model_catalog)
-
-    # Advisor gate signal parser + provider-error sanitization.  The
-    # parser is the only thing translating an advisor's reply into a
-    # CONTINUE/REDIRECT/HALT decision; format drift here means the
-    # runtime gate silently misroutes.  run_advisor_gate is linked so
-    # the offline/dummy-key path can pin that provider bodies never
-    # leak into gate text/raw.
-    add_executable(unit_advisor_gate
-        tests/test_advisor_gate.cpp
-        src/advisor_gate.cpp
-        src/advisor.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-    )
-    target_include_directories(unit_advisor_gate PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_advisor_gate PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-    )
-    add_test(NAME unit_advisor_gate COMMAND unit_advisor_gate)
-
-    # Tool-loop budget: partial delegation results, the one final-answer
-    # call, constitution/env/depth precedence, and plans that continue
-    # past a capped phase. Scripted transport — no provider sockets.
-    add_executable(unit_tool_budget
-        tests/test_tool_budget.cpp
-        src/orchestrator.cpp
-        src/agent.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-        src/constitution.cpp
-        src/commands.cpp
-        src/advisor.cpp
-        src/advisor_gate.cpp
-        src/presence.cpp
-        src/intent.cpp
-        src/decision.cpp
-        src/intent_route.cpp
-        src/embed_route.cpp
-        src/embed_onnx_stub.cpp
-        src/logger.cpp
-        src/context_compaction.cpp
-        src/model_context.cpp
-        src/model_catalog.cpp
-        src/message_codec.cpp
-        src/atomic_file.cpp
-        src/tui/stream_filter.cpp
-        src/tui/block_parser.cpp
-        src/ssrf_guard.cpp
-        src/workspace_map.cpp
-        src/workspace_root.cpp
-    )
-    target_include_directories(unit_tool_budget PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_tool_budget PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-        Threads::Threads
-    )
-    add_test(NAME unit_tool_budget COMMAND unit_tool_budget)
-
-    # Always-on presence: signal parser, watch globs, injection framing.
-    # Tiny target — run_presence_review is linked but not exercised here.
-    add_executable(unit_presence
-        tests/test_presence.cpp
-        src/presence.cpp
-        src/api_client.cpp
-        src/circuit_breaker.cpp
-        src/metrics.cpp
-        src/json.cpp
-    )
-    target_include_directories(unit_presence PRIVATE
-        ${CMAKE_SOURCE_DIR}/include
-        ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
-    )
-    target_link_libraries(unit_presence PRIVATE
-        OpenSSL::SSL
-        OpenSSL::Crypto
-        CURL::libcurl
-    )
-    add_test(NAME unit_presence COMMAND unit_presence)
 
     # Pre-dispatch intent classifier: cue matcher, LLM signal parser,
     # fail-open, apply_routing.  Tiny target — no provider client.
@@ -2237,12 +2025,6 @@ if(INDEX_BUILD_TESTS)
         src/api/in_flight.cpp
         src/api/request_id.cpp
         src/api/sse_stream.cpp
-        src/agent.cpp
-        src/orchestrator.cpp
-        src/constitution.cpp
-        src/advisor.cpp
-        src/advisor_gate.cpp
-        src/presence.cpp
         src/context_compaction.cpp
         src/model_catalog.cpp
         src/model_context.cpp

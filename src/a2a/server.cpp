@@ -29,22 +29,16 @@ struct SkillSpec {
 
 const std::map<std::string, SkillSpec>& skill_catalog() {
     static const std::map<std::string, SkillSpec> kSpecs = {
-        {"/fetch",    {"fetch-url",     "fetch a URL and return its rendered text content"}},
-        {"/search",   {"web-search",    "run a web search query and summarize the top results"}},
-        {"/browse",   {"browse-page",   "open a URL in a browser and extract structured page content"}},
-        {"/exec",     {"shell-exec",    "execute a shell command in a sandboxed environment (gated)"}},
-        {"/write",    {"write-file",    "create or replace a file in the conversation's artifact store"}},
-        {"/read",     {"read-file",     "read a file from the conversation's artifact store"}},
-        {"/list",     {"list-files",    "list files in the conversation's artifact store"}},
-        {"/map",      {"workspace-map", "cheap structural index of the conversation workspace"}},
-        {"/mem",      {"memory",        "read, write, and search the agent's persistent memory"}},
-        {"/mcp",      {"mcp-tools",     "invoke tools exposed by configured MCP servers"}},
-        {"/agent",    {"delegate",      "delegate a sub-task to another arbiter agent"}},
-        {"/parallel", {"parallel-fanout","dispatch the same prompt to multiple agents in parallel"}},
-        {"/advise",   {"advisor-consult","consult a higher-capability advisor model mid-turn"}},
-        {"/todo",     {"todos",         "capture and mark progress on open work items"}},
-        {"/schedule", {"schedule",      "defer or recur agent work on a natural-language schedule"}},
-        {"/lesson",   {"lessons",       "record hard-won remediations for future turns"}},
+        {"fetch_url",      {"fetch-url",      "fetch a URL and return its rendered text content"}},
+        {"web_search",     {"web-search",     "run a web search query and summarize the top results"}},
+        {"exec",           {"shell-exec",     "execute a shell command in a sandboxed environment (gated)"}},
+        {"write_file",     {"write-file",     "create or replace a file in the conversation workspace"}},
+        {"read_file",      {"read-file",      "read a file from the conversation workspace"}},
+        {"list_files",     {"list-files",     "list files in the conversation workspace"}},
+        {"workspace_map",  {"workspace-map",  "structural index of the conversation workspace"}},
+        {"mcp_call",       {"mcp-tools",      "invoke tools exposed by configured MCP servers"}},
+        {"spawn_agent",    {"delegate",       "delegate a sub-task to a synthesized agent"}},
+        {"spawn_parallel", {"parallel-fanout","dispatch sub-tasks to synthesized agents in parallel"}},
     };
     return kSpecs;
 }
@@ -125,21 +119,18 @@ std::string resolve_public_base_url(const ApiServerOptions& opts,
     return "http://" + it->second;
 }
 
-AgentCard build_agent_card(const Constitution& cons,
+AgentCard build_agent_card(const core::AgentSpec& spec,
                            const std::string& agent_id,
                            const std::string& server_base_url,
                            const std::string& version) {
     AgentCard c;
     c.protocol_version = "1.0";
-    c.name             = cons.name.empty() ? agent_id : cons.name;
+    c.name             = spec.id.empty() ? agent_id : spec.id;
 
-    // Description blends role + goal because A2A clients render the
-    // single field; arbiter's role is a short label and the goal is the
-    // sentence-of-purpose.  Skip empties without leaving stray separators.
-    std::string desc = cons.role;
-    if (!cons.goal.empty()) {
+    std::string desc = spec.description;
+    if (!spec.instructions.empty()) {
         if (!desc.empty()) desc += " — ";
-        desc += cons.goal;
+        desc += spec.instructions;
     }
     if (desc.empty()) desc = "arbiter agent";
     c.description = std::move(desc);
@@ -154,11 +145,10 @@ AgentCard build_agent_card(const Constitution& cons,
     c.capabilities.push_notifications       = false;
     c.capabilities.state_transition_history = false;
 
-    // One skill per declared capability, plus a universal "chat" skill
-    // first.  Agents that declare no capabilities still expose chat.
     c.skills.push_back(chat_skill());
-    for (auto& cap : cons.capabilities) {
-        c.skills.push_back(make_skill_from_capability(cap));
+    for (const auto& tool : spec.tools) {
+        if (tool == "*") continue;
+        c.skills.push_back(make_skill_from_capability(tool));
     }
 
     attach_bearer_security(c);

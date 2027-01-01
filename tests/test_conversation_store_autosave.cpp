@@ -1,7 +1,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
-#include "orchestrator.h"
+#include "core/session_runtime.h"
 #include "repl/conversation_store.h"
 
 #include <atomic>
@@ -57,7 +57,7 @@ TEST_CASE("save_async persists and flush() blocks until it lands") {
     EnvVar interval("ARBITER_AUTOSAVE_INTERVAL_SEC", "0");
     const std::string dir = make_temp_dir();
     ConversationStore store(dir);
-    Orchestrator orch({});
+    core::SessionRuntime orch(std::map<std::string, std::string>{});
 
     const std::string id = store.active_id();
     const std::int64_t before_updated_at = store.list().front().updated_at;
@@ -77,7 +77,7 @@ TEST_CASE("save_async coalesces a burst into the latest save") {
     EnvVar interval("ARBITER_AUTOSAVE_INTERVAL_SEC", "0");
     const std::string dir = make_temp_dir();
     ConversationStore store(dir);
-    Orchestrator orch({});
+    core::SessionRuntime orch(std::map<std::string, std::string>{});
 
     const std::string id = store.active_id();
 
@@ -113,7 +113,7 @@ TEST_CASE("save_async keeps a pending slot per conversation id") {
     EnvVar interval("ARBITER_AUTOSAVE_INTERVAL_SEC", "0");
     const std::string dir = make_temp_dir();
     ConversationStore store(dir);
-    Orchestrator orch({});
+    core::SessionRuntime orch(std::map<std::string, std::string>{});
 
     const std::string id_a = store.active_id();
     const std::string id_b = store.create(fs::current_path().string());
@@ -138,7 +138,7 @@ TEST_CASE("mark_dirty is persisted by the periodic autosave tick") {
     EnvVar interval("ARBITER_AUTOSAVE_INTERVAL_SEC", "1");
     const std::string dir = make_temp_dir();
     ConversationStore store(dir);
-    Orchestrator orch({});
+    core::SessionRuntime orch(std::map<std::string, std::string>{});
     CHECK(store.autosave_interval() == std::chrono::seconds(1));
 
     const std::string id = store.active_id();

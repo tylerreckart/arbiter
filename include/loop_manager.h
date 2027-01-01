@@ -2,30 +2,11 @@
 // arbiter/include/loop_manager.h
 //
 // LoopManager owns autonomous agent "loops": an agent is invoked repeatedly in
-// a dedicated thread, each iteration running a full orchestrator send() (tool
-// dispatch + advisor gate when configured).  Self-prompt continuations pin the
-// loop's initial prompt as original_query so the gate's [ORIGINAL TASK] stays
-// stable across iterations.  Stop conditions:
-//   • gate mode  — advisor CONTINUE (gate_approved) or HALT (!ok)
-//   • consult/off — consecutive idle turns (no tool calls), max iterations,
-//                   or user kill/inject
-//
-// Public surface:
-//   start()      — spawn a new loop, return its id
-//   kill()       — stop a loop and join its thread
-//   suspend()    — pause before the next iteration
-//   resume()     — wake a suspended loop
-//   inject()     — hand the next iteration a new prompt
-//   list()       — human-readable table for /loops
-//   log()        — buffered output for /log
-//   log_since()  — incremental tail for /watch
-//   is_stopped() — poll for exit
-//   reap_stopped()/has_active()/active_count() — lifecycle queries
-//
-// Lifecycle: the destructor stops all loops and joins their threads so the
-// manager is safe to let go of scope.
+// a dedicated thread via v2 core::SessionRuntime. Stop conditions:
+//   • consecutive idle turns (no tool calls), max iterations, error, or
+//     user kill/inject.
 
-#include "orchestrator.h"
+#include "core/session_runtime.h"
 #include "repl/queues.h"
 
 #include <atomic>
@@ -45,14 +26,11 @@ enum class LoopState { Running, Suspended, Stopped };
 const char* loop_state_str(LoopState s);
 
 struct LoopEntry {
-    // Immutable after start() — readable without a lock.
     std::string loop_id;
     std::string agent_id;
+    std::string conversation_id;
     std::chrono::steady_clock::time_point started;
 
-    // `mu` guards every mutable field below.  The loop thread and the
-    // manager's query/control APIs both take it; the manager's own map
-    // mutex only protects the loop_id → entry map, never entry state.
     std::mutex              mu;
     std::condition_variable cv;
     LoopState   state   = LoopState::Running;
@@ -62,18 +40,11 @@ struct LoopEntry {
     std::atomic<bool> stop_req{false};
     std::atomic<bool> suspend_req{false};
 
-    // Per-loop cancel token.  kill() request_cancel()s it so an in-flight
-    // orch.send() aborts instead of running to completion.
     std::shared_ptr<CancelToken> cancel_token;
-    Orchestrator* orch = nullptr;
+    core::SessionRuntime* runtime = nullptr;
 
-    // Buffered output — loop runs silently; pull via /log <id>.
     std::vector<std::string> output_log;
-
-    // Terminal-visible error message set when loop exits abnormally.
     std::string stop_reason;
-
-    // Output queue: loop threads push failure / completion banners here.
     OutputQueue* oq = nullptr;
 
     std::thread thread;
@@ -89,12 +60,15 @@ class LoopManager {
 public:
     ~LoopManager();
 
-    std::string start(Orchestrator& orch,
+    std::string start(core::SessionRuntime& runtime,
+                      const std::string& conversation_id,
                       const std::string& agent_id,
                       const std::string& initial_prompt,
+                      core::SessionTurnOptions base_opts = {},
                       OutputQueue* oq = nullptr);
 
     bool kill   (const std::string& lid);
+    void kill_for_output_queue(const OutputQueue* oq);
     bool suspend(const std::string& lid);
     bool resume (const std::string& lid);
     bool inject (const std::string& lid, const std::string& msg);
@@ -119,7 +93,10 @@ public:
     std::vector<LoopBrief> briefs() const;
 
 private:
-    static void run_loop(LoopEntry* e, Orchestrator& orch, std::string initial_prompt);
+    static void run_loop(LoopEntry* e,
+                         core::SessionRuntime& runtime,
+                         std::string initial_prompt,
+                         core::SessionTurnOptions base_opts);
 
     mutable std::mutex mu_;
     std::map<std::string, std::unique_ptr<LoopEntry>> loops_;

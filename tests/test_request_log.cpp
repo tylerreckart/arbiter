@@ -691,10 +691,6 @@ TEST_CASE("should_persist_conversation_turn keeps unfinished-but-useful turns") 
     iter.error_type = "iteration_limit";
     CHECK(should_persist_conversation_turn(iter));
 
-    ApiResponse halt;
-    halt.error_type = "advisor_halt";
-    CHECK(should_persist_conversation_turn(halt));
-
     ApiResponse cont;
     cont.error_type = "continuation_failed";
     cont.content = "partial assistant text";

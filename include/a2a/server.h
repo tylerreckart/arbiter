@@ -10,7 +10,7 @@
 #include "a2a/types.h"
 #include "api_client.h"
 #include "api_server.h"
-#include "constitution.h"
+#include "core/agent_spec.h"
 
 #include <map>
 #include <string>
@@ -24,12 +24,8 @@ namespace arbiter::a2a {
 std::string resolve_public_base_url(const ApiServerOptions& opts,
                                     const std::map<std::string, std::string>& headers);
 
-// Map an arbiter Constitution onto an A2A AgentCard for serving.
-// `agent_id` is the URL-facing handle (the index master is "index";
-// stored agents use their tenant catalog id).  `version` is opaque —
-// callers thread the agent's `updated_at` timestamp in so cached cards
-// can be invalidated downstream.
-AgentCard build_agent_card(const Constitution& c,
+// Map an arbiter v2 AgentSpec onto an A2A AgentCard for serving.
+AgentCard build_agent_card(const core::AgentSpec& spec,
                            const std::string& agent_id,
                            const std::string& server_base_url,
                            const std::string& version);

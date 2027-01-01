@@ -65,7 +65,6 @@ namespace arbiter {
 class IdempotencyCache;
 class Metrics;
 class NotificationBus;
-class Orchestrator;
 class ProviderCircuitBreaker;
 class RequestEventBus;
 class SandboxManager;
@@ -75,8 +74,8 @@ class TenantStore;
 struct Tenant;
 
 // Tracks in-flight orchestrations so a cancel request on thread Y can
-// reach into the Orchestrator created on thread X and hit cancel().  Keyed
-// by a short hex request_id assigned at stream-receive time.
+// reach into the v2 ApiClient / CancelToken on thread X and cancel it.
+// Keyed by a short hex request_id assigned at request-receive time.
 //
 // Entries are added by an RAII guard inside the request handler and
 // removed when the guard falls out of scope, so a racing cancel on an
@@ -84,7 +83,6 @@ struct Tenant;
 // dangling pointer.
 struct InFlightRegistry {
     struct Entry {
-        Orchestrator*                orch         = nullptr;
         int64_t                      tenant_id    = 0;
         std::atomic<bool>*           cancel_flag  = nullptr;  // reconcile; JIT ensure also sets cancel_token
         ApiClient*                   client       = nullptr;  // v2 CoreRuntime client
@@ -94,11 +92,7 @@ struct InFlightRegistry {
     std::unordered_map<std::string, Entry> by_id;
 
     // Cancel every registered orchestration for `tenant_id`.  Holds `mu`
-    // across Orchestrator::cancel() (same race rule as handle_cancel —
-    // releasing before the deref races ~InFlightScope).  No-op when none
-    // match.  Shared by admin PATCH disable and rotate-token so the hot
-    // kill-switch stays one implementation; CLI disable/rotate cannot
-    // reach this registry (separate process) and remain DB-only.
+    // across cancel() so ~InFlightScope cannot race.  No-op when none match.
     void cancel_for_tenant(int64_t tenant_id);
 };
 
@@ -207,49 +201,10 @@ struct ApiServerOptions {
 
 };
 
-// Build a synchronous-friendly Orchestrator wired with the same memory,
-// MCP, search, and A2A bridges that /v1/orchestrate uses, but without the
-// SSE / file-interceptor plumbing that depends on a per-request streaming
-// sink.  Used by the A2A `message/send` (synchronous) path and by the
-// background Scheduler.  The returned Orchestrator is fully self-contained
-// and tenant-scoped; the caller invokes `orch->send(agent_id, prompt)` to
-// run one turn.  On failure, returns null and populates `err_out`.
-//
-// `target_agent_id` is extra-fetched when it fell off the newest-200
-// catalog page so a stored agent GET /v1/agents/:id still finds can run.
-std::unique_ptr<Orchestrator>
-build_blocking_orchestrator(const ApiServerOptions& opts,
-                             TenantStore& tenants,
-                             const Tenant& tenant,
-                             std::string& err_out,
-                             int64_t conversation_id = 0,
-                             const std::string& target_agent_id = "");
-
 // HTTP-visible conversation rows (excludes TUI-only sidebar threads).
 bool is_http_scoped_conversation(TenantStore& tenants,
                                  int64_t tenant_id,
                                  int64_t conversation_id);
-
-// Replay stored history into the agent and append the user turn.  Shared by
-// POST /v1/orchestrate and the background scheduler.  Returns false when
-// hydration or user-message persistence failed.
-//
-// When the conversation already ends in an unmatched user prompt with the
-// same content (a previous crash or failed send), that row is reused instead
-// of appending a duplicate, and it is omitted from hydrated history so
-// Orchestrator::send does not present the prompt twice.  On success,
-// `prepared_user_message_id` (when non-null) receives the user-row id so
-// callers can roll it back if the turn does not complete.
-bool prepare_blocking_conversation_turn(
-    Orchestrator& orch,
-    TenantStore& tenants,
-    int64_t tenant_id,
-    int64_t conversation_id,
-    const std::string& agent_id,
-    const std::string& user_message,
-    const std::string& request_id,
-    const std::function<void(const std::string&)>& log_error,
-    int64_t* prepared_user_message_id = nullptr);
 
 // Rolls back a prepared user message unless commit() is called after a
 // successful assistant persist.  Recurring scheduler retries and failed
@@ -274,52 +229,42 @@ private:
     bool committed_ = false;
 };
 
-// Iteration-limit, advisor-halt, and continuation-failed turns produced
-// real assistant output; persist them even though ok=false so
-// HTTP/scheduler conversations do not lose work.  Cancel stays out —
-// the user aborted before a complete turn.
+// Iteration-limit and continuation-failed turns produced real assistant
+// output; persist them even though ok=false so HTTP/scheduler
+// conversations do not lose work.  Cancel stays out.
 inline bool should_persist_conversation_turn(const ApiResponse& resp) {
     return resp.ok ||
            resp.error_type == "iteration_limit" ||
-           resp.error_type == "advisor_halt" ||
            resp.error_type == "continuation_failed";
 }
 
-// Persist assistant output + compaction after a blocking turn completes.
-// Returns true when the assistant row was written (or persistence was
-// skipped because the turn should not be stored).  Callers must gate
-// BlockingConversationTurnGuard::commit() on this result so a failed
-// assistant append rolls back the prepared user row.
-bool persist_blocking_conversation_turn(
-    Orchestrator& orch,
-    TenantStore& tenants,
-    int64_t tenant_id,
-    int64_t conversation_id,
-    const std::string& agent_id,
-    const ApiResponse& resp,
-    const std::string& request_id,
-    bool tenant_active,
-    const std::function<void(const std::string&)>& log_error);
+struct BlockingTurnResult {
+    bool        ok = false;
+    std::string content;
+    std::string error;
+    std::string error_type;
+    int         input_tokens  = 0;
+    int         output_tokens = 0;
+    bool        init_failed              = false;
+    bool        agent_not_found          = false;
+    bool        conversation_load_failed = false;
+};
 
-// Wire tool invokers (/mem, /search, /schedule, /todo, /mcp, /a2a, /exec,
-// artifacts) onto an existing Orchestrator without replacing its agent
-// catalog.  Used by the interactive TUI and by build_blocking_orchestrator.
-// `orch` must outlive all invoker lambdas that capture its pointer
-// (structured-memory reader/writer).  Artifact store bridges are wired
-// only when conversation_id > 0.
-//
-// Prefer the shared atomic overload for long-lived Orchestrators (TUI)
-// so conversation scope can move without reinstalling callbacks mid-turn.
-void wire_orchestrator_tools(Orchestrator& orch,
-                             const ApiServerOptions& opts,
-                             TenantStore& tenants,
-                             int64_t tenant_id,
-                             int64_t conversation_id);
-void wire_orchestrator_tools(Orchestrator& orch,
-                             const ApiServerOptions& opts,
-                             TenantStore& tenants,
-                             int64_t tenant_id,
-                             std::shared_ptr<std::atomic<int64_t>> conversation_id);
+// Run a single synchronous v2 CoreRuntime turn for a tenant (used by the
+// background Scheduler).  Handles tenant catalog loading, builtin tool
+// wiring, optional conversation history hydration + user/assistant
+// persistence with rollback guard, InFlightRegistry registration, and
+// TenantPreflight enforcement.
+BlockingTurnResult run_v2_blocking_turn(
+    const ApiServerOptions& opts,
+    TenantStore& tenants,
+    const Tenant& tenant,
+    InFlightRegistry* in_flight,
+    const std::string& request_id,
+    const std::string& agent_id,
+    const std::string& user_message,
+    int64_t conversation_id = 0,
+    const std::function<void(const std::string&)>& log_error = {});
 
 // Per-exec-thread override for tool conversation scope.  Pane exec threads
 // set this at turn start so concurrent panes don't share one atomic id.

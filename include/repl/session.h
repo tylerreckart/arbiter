@@ -6,9 +6,9 @@
 
 #include "api_server.h"
 #include "config.h"
+#include "core/session_runtime.h"
 #include "loop_manager.h"
 #include "notification_bus.h"
-#include "orchestrator.h"
 #include "remote/api_client.h"
 #include "remote/connect_config.h"
 #include "repl/conversation_store.h"
@@ -104,7 +104,7 @@ struct ReplSession {
     UiContext         ui_ctx;
 
     std::string dir;
-    Orchestrator orch;
+    core::SessionRuntime orch;
     Config cfg;
     LoopManager loops;
 
@@ -222,6 +222,10 @@ struct ReplSession {
     // ── session_callbacks.cpp ──────────────────────────────────────────────
     std::unique_ptr<Pane> make_pane();
     void install_orch_callbacks();
+    core::SessionTurnOptions build_pane_turn_options(
+        Pane& pane,
+        class StreamRenderer* renderer = nullptr,
+        std::vector<ContentPart> user_parts = {});
     std::string spawn_pane(const std::string& req_agent, const std::string& message);
 
     // ── slash_commands.cpp ─────────────────────────────────────────────────

@@ -6,7 +6,6 @@
 
 #include "api/in_flight_scope.h"
 #include "api_server.h"
-#include "orchestrator.h"
 #include "schedule_parser.h"
 #include "tenant_limiter.h"
 #include "tenant_store.h"
@@ -267,87 +266,6 @@ bool Scheduler::fire_task(const TenantStore::ScheduledTask& task) {
         bus_->publish(n);
     }
 
-    std::string init_err;
-    auto orch = build_blocking_orchestrator(*opts_, *tenants_, *tenant_opt,
-                                            init_err, task.conversation_id,
-                                            task.agent_id);
-
-    if (!orch) {
-        const int64_t completed_at = now_epoch();
-        tenants_->update_task_run(task.tenant_id, run.id,
-            std::optional<std::string>("failed"),
-            completed_at,
-            std::nullopt,
-            std::optional<std::string>(init_err),
-            std::nullopt, std::nullopt,
-            std::optional<bool>(true));
-        if (bus_) {
-            Notification n;
-            n.kind          = Notification::Kind::RunFailed;
-            n.tenant_id     = task.tenant_id;
-            n.task_id       = task.id;
-            n.run_id        = run.id;
-            n.status        = "failed";
-            n.agent_id      = task.agent_id;
-            n.started_at    = started_at;
-            n.completed_at  = completed_at;
-            n.error_message = init_err;
-            bus_->publish(n);
-        }
-        // Keep the schedule active so a transient init failure can retry.
-        if (task.schedule_kind == "recurring") {
-            int64_t next = next_fire_for_recur(task.recur_json, now_epoch());
-            if (next == 0) next = now_epoch() + 3600;
-            release_running_lease(*tenants_, task.tenant_id, task.id,
-                std::optional<std::string>("active"),
-                std::optional<int64_t>(next),
-                std::optional<int64_t>(started_at),
-                std::optional<int64_t>(run.id),
-                std::optional<int64_t>(1));
-        } else {
-            release_running_lease(*tenants_, task.tenant_id, task.id,
-                std::optional<std::string>("failed"),
-                std::nullopt,
-                std::optional<int64_t>(started_at),
-                std::optional<int64_t>(run.id),
-                std::optional<int64_t>(1));
-        }
-        return true;
-    }
-
-    // Disallow targeting an unknown agent for non-`index` ids.  The master
-    // orchestrator (`index`) is always available; named agents must be in
-    // the tenant catalog.
-    if (task.agent_id != "index" && !orch->has_agent(task.agent_id)) {
-        const int64_t completed_at = now_epoch();
-        std::string err = "agent '" + task.agent_id +
-            "' not found in tenant catalog; pause this schedule or restore the agent";
-        tenants_->update_task_run(task.tenant_id, run.id,
-            std::optional<std::string>("failed"),
-            completed_at, std::nullopt, std::optional<std::string>(err),
-            std::nullopt, std::nullopt, std::optional<bool>(true));
-        release_running_lease(*tenants_, task.tenant_id, task.id,
-            std::optional<std::string>("paused"),
-            std::nullopt,
-            std::optional<int64_t>(started_at),
-            std::optional<int64_t>(run.id),
-            std::optional<int64_t>(1));
-        if (bus_) {
-            Notification n;
-            n.kind          = Notification::Kind::RunFailed;
-            n.tenant_id     = task.tenant_id;
-            n.task_id       = task.id;
-            n.run_id        = run.id;
-            n.status        = "failed";
-            n.agent_id      = task.agent_id;
-            n.started_at    = started_at;
-            n.completed_at  = completed_at;
-            n.error_message = err;
-            bus_->publish(n);
-        }
-        return true;
-    }
-
     auto fail_run = [&](const std::string& err,
                         const std::optional<std::string>& task_status) {
         const int64_t completed_at = now_epoch();
@@ -393,81 +311,58 @@ bool Scheduler::fire_task(const TenantStore::ScheduledTask& task) {
         }
     };
 
-    std::optional<BlockingConversationTurnGuard> prepared_turn;
-    if (task.conversation_id > 0) {
-        auto log_prepare = [](const std::string& msg) {
-            std::fprintf(stderr, "[scheduler] %s\n", msg.c_str());
-        };
-        int64_t prepared_user_message_id = 0;
-        if (!prepare_blocking_conversation_turn(
-                *orch, *tenants_, task.tenant_id, task.conversation_id,
-                task.agent_id, task.message, req_id, log_prepare,
-                &prepared_user_message_id)) {
-            // Transient hydration failures should retry — mirror init-failure
-            // handling (keep recurring schedules active with next_fire_at).
-            const std::optional<std::string> task_status =
-                task.schedule_kind == "recurring"
-                    ? std::nullopt
-                    : std::optional<std::string>("failed");
-            fail_run("conversation history could not be loaded", task_status);
-            return true;
-        }
-        prepared_turn.emplace(*tenants_, task.tenant_id, task.conversation_id,
-                              prepared_user_message_id);
+    auto log_sched = [](const std::string& msg) {
+        std::fprintf(stderr, "[scheduler] %s\n", msg.c_str());
+    };
+    const BlockingTurnResult res = run_v2_blocking_turn(
+        *opts_, *tenants_, *tenant_opt, in_flight_, req_id,
+        task.agent_id, task.message, task.conversation_id, log_sched);
+
+    if (res.init_failed) {
+        const std::optional<std::string> task_status =
+            task.schedule_kind == "recurring"
+                ? std::nullopt
+                : std::optional<std::string>("failed");
+        fail_run(res.error.empty() ? std::string(kTenantFacingRunError) : res.error,
+                 task_status);
+        return true;
     }
 
-    // Run one turn synchronously.  Sub-agent delegation, tool calls, and
-    // memory bridges all execute inline; the call returns when the agent
-    // hits a terminal turn (no more tool calls).
-    ApiResponse resp;
+    if (res.agent_not_found) {
+        const std::string err = "agent '" + task.agent_id +
+            "' not found in tenant catalog; pause this schedule or restore the agent";
+        fail_run(err, std::optional<std::string>("paused"));
+        return true;
+    }
+
+    if (res.conversation_load_failed) {
+        const std::optional<std::string> task_status =
+            task.schedule_kind == "recurring"
+                ? std::nullopt
+                : std::optional<std::string>("failed");
+        fail_run("conversation history could not be loaded", task_status);
+        return true;
+    }
+
+    const bool ok = res.ok;
     std::string err;
-    bool ok = false;
-    try {
-        if (in_flight_) {
-            InFlightScope in_flight_scope(*in_flight_, req_id, orch.get(),
-                                          task.tenant_id);
-            resp = orch->send(task.agent_id, task.message);
-        } else {
-            resp = orch->send(task.agent_id, task.message);
-        }
-        ok = resp.ok;
-        if (!ok) {
-            std::fprintf(stderr,
-                "[scheduler] task %lld failed: %s\n",
-                (long long)task.id, resp.error.c_str());
-            err = kTenantFacingRunError;
-        }
-    } catch (const std::exception& e) {
+    if (!ok) {
         std::fprintf(stderr,
-            "[scheduler] task %lld threw: %s\n",
-            (long long)task.id, e.what());
+            "[scheduler] task %lld failed: %s\n",
+            (long long)task.id, res.error.c_str());
         err = kTenantFacingRunError;
-        ok = false;
-    }
-
-    const bool assistant_persisted = persist_blocking_conversation_turn(
-        *orch, *tenants_, task.tenant_id, task.conversation_id,
-        task.agent_id, resp, req_id, true,
-        [](const std::string& msg) {
-            std::fprintf(stderr, "[scheduler] %s\n", msg.c_str());
-        });
-    if (should_persist_conversation_turn(resp) && assistant_persisted &&
-        prepared_turn) {
-        prepared_turn->commit();
-    } else {
-        prepared_turn.reset();
     }
 
     const int64_t completed_at = now_epoch();
-    const std::string final_text = ok ? truncate_summary(resp.content) : "";
+    const std::string final_text = ok ? truncate_summary(res.content) : "";
 
     tenants_->update_task_run(task.tenant_id, run.id,
         std::optional<std::string>(ok ? "succeeded" : "failed"),
         completed_at,
         std::optional<std::string>(final_text),
         std::optional<std::string>(err),
-        std::optional<int64_t>(resp.input_tokens),
-        std::optional<int64_t>(resp.output_tokens),
+        std::optional<int64_t>(res.input_tokens),
+        std::optional<int64_t>(res.output_tokens),
         std::optional<bool>(true));
 
     // Advance the parent task and drop the in-flight lease.
