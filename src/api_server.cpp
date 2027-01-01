@@ -3743,7 +3743,8 @@ void handle_request_events(int fd, const std::string& request_id,
         });
 
     // Drain — exit when we've delivered the terminal envelope.
-    using clock = std::chrono::steady_clock;
+    // Use system_clock so wait_until calls pthread_cond_timedwait (GCC 11 libtsan).
+    using clock = std::chrono::system_clock;
     auto next_heartbeat = clock::now() + std::chrono::seconds(30);
     while (!saw_terminal.load() || true) {
         RequestEventEnvelope ev;
@@ -5580,7 +5581,8 @@ void handle_notifications_stream(int fd, TenantStore& tenants, Tenant tenant,
     };
 
     // Heartbeat every 30s so reverse proxies don't time the connection out.
-    using clock = std::chrono::steady_clock;
+    // Use system_clock so wait_until calls pthread_cond_timedwait (GCC 11 libtsan).
+    using clock = std::chrono::system_clock;
     auto next_heartbeat = clock::now() + std::chrono::seconds(30);
 
     while (client_alive.load()) {
@@ -8953,7 +8955,8 @@ void handle_a2a_tasks_resubscribe(int fd,
             }
         });
 
-    using clock = std::chrono::steady_clock;
+    // Use system_clock so wait_until calls pthread_cond_timedwait (GCC 11 libtsan).
+    using clock = std::chrono::system_clock;
     auto next_heartbeat = clock::now() + std::chrono::seconds(30);
     while (true) {
         RequestEventEnvelope ev;
@@ -10880,7 +10883,9 @@ void ApiServer::stop() {
     }
     if (drain_seconds > 0 && initial > 0) {
         std::unique_lock<std::mutex> lk(drain_mu_);
-        drain_cv_.wait_for(lk, std::chrono::seconds(drain_seconds),
+        // Use system_clock wait_until (pthread_cond_timedwait) for GCC 11 libtsan.
+        drain_cv_.wait_until(lk,
+            std::chrono::system_clock::now() + std::chrono::seconds(drain_seconds),
             [this]{ return active_connections_.load(
                         std::memory_order_acquire) == 0; });
     }

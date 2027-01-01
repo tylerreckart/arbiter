@@ -141,8 +141,12 @@ void Scheduler::tick_loop() {
             std::fprintf(stderr, "[scheduler] tick error: %s\n", e.what());
         }
         std::unique_lock<std::mutex> lk(sleep_mu_);
-        sleep_cv_.wait_for(lk, std::chrono::seconds(interval_s_),
-                            [this]{ return !running_.load(); });
+        // Use system_clock wait_until (pthread_cond_timedwait) rather than
+        // steady_clock wait_for (pthread_cond_clockwait), which GCC 11 libtsan
+        // does not intercept and misreports as a double-lock on shutdown.
+        sleep_cv_.wait_until(lk,
+            std::chrono::system_clock::now() + std::chrono::seconds(interval_s_),
+            [this]{ return !running_.load(); });
     }
 }
 

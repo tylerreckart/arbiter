@@ -72,7 +72,11 @@ void SseStream::start_heartbeat_locked() {
         using clock = std::chrono::steady_clock;
         std::unique_lock<std::mutex> lk(mu_);
         while (!hb_stop_ && !closed_) {
-            hb_cv_.wait_for(lk, std::chrono::seconds(kHeartbeatTickSeconds));
+            // Use system_clock wait_until (pthread_cond_timedwait) so GCC 11
+            // libtsan properly intercepts the mutex unlock/relock.
+            hb_cv_.wait_until(lk,
+                std::chrono::system_clock::now() +
+                std::chrono::seconds(kHeartbeatTickSeconds));
             if (hb_stop_ || closed_) break;
             auto now = clock::now();
             if (now - last_write_ < std::chrono::seconds(kHeartbeatSeconds))
