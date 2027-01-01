@@ -76,7 +76,7 @@ jobs:
           # a vanishing user base).  Apple stopped shipping Intel
           # Macs in 2023; remaining users run the arm64 binary via
           # Rosetta 2 transparently.
-          - runs_on:    macos-14
+          - runs_on:    macos-15
             os_slug:    macos
             arch_slug:  arm64
           - runs_on:    ubuntu-22.04   # glibc 2.35 — broad Linux compat

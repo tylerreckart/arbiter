@@ -197,9 +197,19 @@ void register_builtin_tools(ToolRegistry& registry,
                     confirmed = true;
                 }
 
+                auto run_host_exec = [&]() {
+                    if (ctx.cancel) {
+                        CommandCancelScope scope([c = ctx.cancel]() {
+                            return c->load(std::memory_order_acquire);
+                        });
+                        return cmd_exec(command, confirmed);
+                    }
+                    return cmd_exec(command, confirmed);
+                };
+
                 const std::string res = cfg.exec_invoker
                     ? cfg.exec_invoker(command)
-                    : cmd_exec(command, confirmed);
+                    : run_host_exec();
                 return {!result_is_error(res), res, {}};
             });
     }
