@@ -7,6 +7,7 @@
 // constitutions, advisor gates, presence, or Writ DSL parsing.
 
 #include "api_client.h"
+#include "context_compaction.h"
 #include "core/agent_spec.h"
 #include "core/jit_synthesizer.h"
 #include "core/tool_registry.h"
@@ -35,6 +36,7 @@ struct RuntimeEvent {
         IntentRouted,
         AgentSpawned,
         AgentTeardown,
+        ContextCompacted,
     };
 
     Kind        kind = Kind::TurnStart;
@@ -66,6 +68,15 @@ struct TurnOptions {
     ConfirmFn                    confirm;
     StreamCallback               on_text_delta;
     EventCallback                on_event;
+    // Per-tool output budget (head+tail truncation before appending to history). 0 = unlimited.
+    size_t                       max_tool_output_chars = 64 * 1024;
+    // Concurrency cap for parallel read-only tool batches within a single turn.
+    // 0 = default (jit_cfg.max_parallel); 1 = strictly sequential.
+    int                          max_parallel_tools = 0;
+    // Optional mid-turn context compaction inside multi-step tool loops.
+    const CompactionConfig*      compaction_config = nullptr;
+    CompactionState*             compaction_state  = nullptr;
+    std::string                  compaction_model;
 };
 
 struct TurnResult {
@@ -80,10 +91,13 @@ struct TurnResult {
     int         turns_used = 0;
     int         tool_calls_executed = 0;
     int         input_tokens = 0;
+    int         last_input_tokens = 0; // input tokens of the most recent API request (context fill)
     int         output_tokens = 0;
     bool        has_cost = false;
     double      cost_usd = 0;
     bool        budget_exhausted = false;
+    int         tool_outputs_truncated = 0;
+    int         compactions_performed = 0;
     Intent      intent;
 };
 

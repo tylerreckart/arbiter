@@ -51,6 +51,64 @@ std::string truncate_preview(const std::string& s, size_t max_chars = 240) {
     return s.substr(0, max_chars) + "...";
 }
 
+// UTF-8-safe head+tail truncation for oversized tool outputs so both leading
+// headers and trailing errors/summaries survive into the model context.
+std::string truncate_tool_output(std::string output,
+                                 size_t max_chars,
+                                 bool& was_truncated) {
+    was_truncated = false;
+    if (max_chars == 0 || output.size() <= max_chars) return output;
+
+    was_truncated = true;
+    const size_t total = output.size();
+
+    auto snap_utf8_end = [&](size_t pos) {
+        while (pos > 0 &&
+               (static_cast<unsigned char>(output[pos]) & 0xC0) == 0x80) {
+            --pos;
+        }
+        return pos;
+    };
+    auto snap_utf8_start = [&](size_t pos) {
+        while (pos < output.size() &&
+               (static_cast<unsigned char>(output[pos]) & 0xC0) == 0x80) {
+            ++pos;
+        }
+        return pos;
+    };
+
+    if (max_chars < 160) {
+        return output.substr(0, snap_utf8_end(max_chars));
+    }
+
+    // Reserve space for the middle marker using worst-case digit counts.
+    const std::string sample_marker =
+        "\n\n...[truncated " + std::to_string(total) + " of " +
+        std::to_string(total) +
+        " chars; narrow query or use offset/limit]...\n\n";
+    if (sample_marker.size() >= max_chars) {
+        return output.substr(0, snap_utf8_end(max_chars));
+    }
+
+    const size_t budget = max_chars - sample_marker.size();
+    const size_t head_len = snap_utf8_end((budget * 3) / 4);
+    const size_t tail_budget = budget > head_len ? (budget - head_len) : 0;
+    const size_t tail_start = snap_utf8_start(total - tail_budget);
+    const size_t omitted = tail_start > head_len ? (tail_start - head_len) : 0;
+
+    const std::string marker =
+        "\n\n...[truncated " + std::to_string(omitted) + " of " +
+        std::to_string(total) +
+        " chars; narrow query or use offset/limit]...\n\n";
+
+    std::string out;
+    out.reserve(head_len + marker.size() + (total - tail_start));
+    out.append(output, 0, head_len);
+    out.append(marker);
+    out.append(output, tail_start, total - tail_start);
+    return out;
+}
+
 std::vector<std::string> parse_string_list(const JsonValue& obj, const char* key) {
     std::vector<std::string> out;
     auto v = obj.get(key);
@@ -152,6 +210,7 @@ void CoreRuntime::register_jit_delegation_tools() {
                     child_opts.on_text_delta = nullptr;  // don't interleave child prose on parent stream
                     child_opts.stream = false;
                     child_opts.user_parts.clear();
+                    child_opts.compaction_state = nullptr;  // ephemeral child owns its own history
                 }
                 child_opts.workspace_root = ctx.workspace_root;
                 child_opts.depth = ctx.depth + 1;
@@ -225,6 +284,7 @@ void CoreRuntime::register_jit_delegation_tools() {
                     child_opts.on_text_delta = nullptr;
                     child_opts.stream = false;
                     child_opts.user_parts.clear();
+                    child_opts.compaction_state = nullptr;  // parallel children must not share parent compaction state
                 }
                 child_opts.workspace_root = ctx.workspace_root;
                 child_opts.depth = ctx.depth + 1;
@@ -318,6 +378,20 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
     const auto tool_defs = registry_.definitions_for(spec.tools);
     const int max_tool_turns = std::max(1, spec.max_turns);
     const bool use_stream = opts.stream || static_cast<bool>(opts.on_text_delta);
+    const int max_parallel_tools = std::max(
+        1, opts.max_parallel_tools > 0 ? opts.max_parallel_tools : jit_cfg_.max_parallel);
+
+    CompactionState local_compaction;
+    CompactionState* comp_state = opts.compaction_state
+        ? opts.compaction_state
+        : (opts.compaction_config ? &local_compaction : nullptr);
+    const std::string comp_model = !opts.compaction_model.empty()
+        ? opts.compaction_model
+        : out.model;
+    const std::string pinned_task = user_message.empty()
+        ? std::string{}
+        : ("Active user request:\n" + compaction_boundary_content(user_message));
+    int last_prompt_tokens = 0;
 
     for (int turn = 0; turn <= max_tool_turns; ++turn) {
         if (is_cancelled(opts, client_)) {
@@ -332,10 +406,50 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
             out.budget_exhausted = true;
         }
 
+        std::vector<Message> model_view =
+            (comp_state && !comp_state->summary.empty())
+                ? build_model_messages(history, *comp_state)
+                : history;
+
+        if (turn > 0 && opts.compaction_config && opts.compaction_config->enabled && comp_state) {
+            const size_t uncompacted_len =
+                history.size() > comp_state->covered_until
+                    ? (history.size() - comp_state->covered_until)
+                    : 0;
+            if (should_auto_compact(*opts.compaction_config,
+                                    last_prompt_tokens,
+                                    out.model,
+                                    uncompacted_len,
+                                    model_view_char_count(model_view))) {
+                const size_t prev_covered = comp_state->covered_until;
+                if (run_compaction(client_, comp_model, history, *comp_state,
+                                   *opts.compaction_config, pinned_task,
+                                   /*allow_mid_turn=*/true)) {
+                    model_view = build_model_messages(history, *comp_state);
+                    last_prompt_tokens = 0;
+                    out.compactions_performed++;
+                    const size_t compacted = comp_state->covered_until > prev_covered
+                        ? (comp_state->covered_until - prev_covered)
+                        : 0;
+                    RuntimeEvent cev;
+                    cev.kind = RuntimeEvent::Kind::ContextCompacted;
+                    cev.agent_id = spec.id;
+                    cev.model = out.model;
+                    cev.stream_id = sid;
+                    cev.turn = turn;
+                    cev.depth = opts.depth;
+                    cev.text = "Compacted " + std::to_string(compacted) +
+                               " earlier tool-loop messages (generation " +
+                               std::to_string(comp_state->generation) + ").";
+                    emit_event(opts, cev);
+                }
+            }
+        }
+
         ApiRequest req;
         req.model = out.model;
         req.system_prompt = spec.instructions;
-        req.messages = history;
+        req.messages = std::move(model_view);
         req.max_tokens = spec.max_tokens;
         req.temperature = spec.temperature;
         if (!final_synthesis_only && !tool_defs.empty()) {
@@ -365,6 +479,10 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
 
         out.turns_used++;
         out.input_tokens += resp.input_tokens;
+        if (resp.input_tokens > 0) {
+            last_prompt_tokens = resp.input_tokens;
+            out.last_input_tokens = resp.input_tokens;
+        }
         out.output_tokens += resp.output_tokens;
         if (resp.has_cost) {
             out.has_cost = true;
@@ -413,7 +531,61 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
         tctx.confirm = opts.confirm;
 
         std::vector<ContentPart> extra_attachments;
-        for (const auto& tc : resp.tool_calls) {
+
+        auto emit_tool_start = [&](const ToolCall& tc) {
+            RuntimeEvent ev;
+            ev.kind = RuntimeEvent::Kind::ToolStart;
+            ev.agent_id = spec.id;
+            ev.model = out.model;
+            ev.stream_id = sid;
+            ev.tool_call_id = tc.id;
+            ev.tool_name = tc.name;
+            ev.tool_args = tc.arguments;
+            ev.turn = turn;
+            ev.depth = opts.depth;
+            emit_event(opts, ev);
+        };
+
+        auto commit_tool_result = [&](const ToolCall& tc, ToolResult tres) {
+            out.tool_calls_executed++;
+            bool truncated = false;
+            std::string bounded = truncate_tool_output(
+                std::move(tres.output), opts.max_tool_output_chars, truncated);
+            if (truncated) out.tool_outputs_truncated++;
+            const std::string preview = truncate_preview(bounded);
+
+            Message tmsg;
+            tmsg.role = "tool";
+            tmsg.tool_call_id = tc.id;
+            tmsg.tool_name = tc.name;
+            tmsg.tool_is_error = !tres.ok;
+            tmsg.content = std::move(bounded);
+            history.push_back(std::move(tmsg));
+
+            RuntimeEvent ev;
+            ev.kind = RuntimeEvent::Kind::ToolEnd;
+            ev.agent_id = spec.id;
+            ev.model = out.model;
+            ev.stream_id = sid;
+            ev.tool_call_id = tc.id;
+            ev.tool_name = tc.name;
+            ev.tool_args = tc.arguments;
+            ev.ok = tres.ok;
+            ev.text = preview;
+            ev.turn = turn;
+            ev.depth = opts.depth;
+            emit_event(opts, ev);
+
+            for (auto& att : tres.attachments) {
+                extra_attachments.push_back(std::move(att));
+            }
+        };
+
+        // Partition tool calls into contiguous runs: runs of >= 2 concurrent-safe
+        // (read-only) calls execute in parallel while preserving exact causality
+        // around mutating calls and deterministic history/event ordering.
+        const size_t total_calls = resp.tool_calls.size();
+        for (size_t idx = 0; idx < total_calls; ) {
             if (is_cancelled(opts, client_)) {
                 out.ok = false;
                 out.error = "request cancelled";
@@ -421,52 +593,61 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
                 return finish(turn);
             }
 
-            {
-                RuntimeEvent ev;
-                ev.kind = RuntimeEvent::Kind::ToolStart;
-                ev.agent_id = spec.id;
-                ev.model = out.model;
-                ev.stream_id = sid;
-                ev.tool_call_id = tc.id;
-                ev.tool_name = tc.name;
-                ev.tool_args = tc.arguments;
-                ev.turn = turn;
-                ev.depth = opts.depth;
-                emit_event(opts, ev);
+            const bool first_safe =
+                max_parallel_tools > 1 && registry_.is_concurrent_safe(resp.tool_calls[idx]);
+            size_t end = idx + 1;
+            if (first_safe) {
+                while (end < total_calls &&
+                       registry_.is_concurrent_safe(resp.tool_calls[end])) {
+                    ++end;
+                }
             }
 
-            ToolResult tres = registry_.invoke(tc, spec.tools, tctx);
-            out.tool_calls_executed++;
+            const size_t wave_len = end - idx;
+            if (wave_len == 1) {
+                const auto& tc = resp.tool_calls[idx];
+                emit_tool_start(tc);
+                ToolResult tres = registry_.invoke(tc, spec.tools, tctx);
+                commit_tool_result(tc, std::move(tres));
+            } else {
+                for (size_t k = 0; k < wave_len; ++k) {
+                    emit_tool_start(resp.tool_calls[idx + k]);
+                }
 
-            const std::string preview = truncate_preview(tres.output);
+                std::vector<ToolResult> wave_results(wave_len);
+                std::atomic<size_t> cursor{0};
+                const size_t workers_n = std::min(
+                    wave_len, static_cast<size_t>(max_parallel_tools));
+                std::vector<std::thread> workers;
+                workers.reserve(workers_n);
+                for (size_t w = 0; w < workers_n; ++w) {
+                    workers.emplace_back([&]() {
+                        for (;;) {
+                            const size_t k = cursor.fetch_add(1, std::memory_order_relaxed);
+                            if (k >= wave_len) break;
+                            if (is_cancelled(opts, client_)) {
+                                wave_results[k] = ToolResult{false, "ERR: cancelled", {}};
+                                continue;
+                            }
+                            wave_results[k] = registry_.invoke(
+                                resp.tool_calls[idx + k], spec.tools, tctx);
+                        }
+                    });
+                }
+                for (auto& th : workers) th.join();
 
-            Message tmsg;
-            tmsg.role = "tool";
-            tmsg.tool_call_id = tc.id;
-            tmsg.tool_name = tc.name;
-            tmsg.tool_is_error = !tres.ok;
-            tmsg.content = std::move(tres.output);
-            history.push_back(std::move(tmsg));
+                if (is_cancelled(opts, client_)) {
+                    out.ok = false;
+                    out.error = "request cancelled";
+                    out.error_type = "cancelled";
+                    return finish(turn);
+                }
 
-            {
-                RuntimeEvent ev;
-                ev.kind = RuntimeEvent::Kind::ToolEnd;
-                ev.agent_id = spec.id;
-                ev.model = out.model;
-                ev.stream_id = sid;
-                ev.tool_call_id = tc.id;
-                ev.tool_name = tc.name;
-                ev.tool_args = tc.arguments;
-                ev.ok = tres.ok;
-                ev.text = preview;
-                ev.turn = turn;
-                ev.depth = opts.depth;
-                emit_event(opts, ev);
+                for (size_t k = 0; k < wave_len; ++k) {
+                    commit_tool_result(resp.tool_calls[idx + k], std::move(wave_results[k]));
+                }
             }
-
-            for (auto& att : tres.attachments) {
-                extra_attachments.push_back(std::move(att));
-            }
+            idx = end;
         }
 
         if (!extra_attachments.empty()) {

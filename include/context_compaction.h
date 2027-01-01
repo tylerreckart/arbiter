@@ -49,9 +49,15 @@ CompactionConfig compaction_config_from_env();
 [[nodiscard]] bool is_tool_results_message(const Message& m);
 
 // Cut index so histories_[cut …] is the recent window (keep last N), snapped
-// so the kept tail starts on a real user turn when possible.
+// so the kept tail starts on a real user turn strictly after `min_cut` when
+// possible.  When `allow_mid_turn` is true (e.g. inside a long single-turn
+// tool loop) and no real user boundary exists in (min_cut, cut], snaps to a
+// safe `assistant` tool-step boundary strictly after `min_cut` so no
+// `assistant(tool_calls)` is ever split from its `tool` replies.
 [[nodiscard]] size_t compute_cut_index(const std::vector<Message>& history,
-                                       size_t keep_messages);
+                                       size_t keep_messages,
+                                       bool allow_mid_turn = false,
+                                       size_t min_cut = 0);
 
 // Model-facing view: optional summary envelope + recent tail.
 [[nodiscard]] std::vector<Message>
@@ -149,7 +155,8 @@ bool run_compaction(ApiClient& client,
                     const std::vector<Message>& history,
                     CompactionState& state,
                     const CompactionConfig& cfg,
-                    const std::string& pinned_facts = {});
+                    const std::string& pinned_facts = {},
+                    bool allow_mid_turn = false);
 
 // If covered_until is past history_len, clear state; otherwise no-op.
 void sanitize_compaction_state(CompactionState& state, size_t history_len);

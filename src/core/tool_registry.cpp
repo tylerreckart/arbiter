@@ -18,13 +18,15 @@ bool allowlist_permits(const std::vector<std::string>& allowlist,
 
 } // namespace
 
-void ToolRegistry::register_tool(ToolDefinition def, ToolHandler handler) {
+void ToolRegistry::register_tool(ToolDefinition def,
+                                 ToolHandler handler,
+                                 ToolOptions opts) {
     if (def.name.empty() || !handler) return;
     if (tools_.find(def.name) == tools_.end()) {
         order_.push_back(def.name);
     }
     std::string key = def.name;
-    tools_[key] = Entry{std::move(def), std::move(handler)};
+    tools_[key] = Entry{std::move(def), std::move(handler), std::move(opts)};
 }
 
 bool ToolRegistry::unregister_tool(const std::string& name) {
@@ -41,6 +43,22 @@ bool ToolRegistry::has(const std::string& name) const {
 
 std::vector<std::string> ToolRegistry::names() const {
     return order_;
+}
+
+bool ToolRegistry::is_concurrent_safe(const ToolCall& call) const {
+    auto it = tools_.find(call.name);
+    if (it == tools_.end()) return false;
+    const auto& opts = it->second.options;
+    if (!opts.is_concurrent_safe) {
+        return opts.concurrent_safe;
+    }
+    try {
+        auto args = call.arguments.empty() ? jobj() : json_parse(call.arguments);
+        if (!args || !args->is_object()) return false;
+        return opts.is_concurrent_safe(*args);
+    } catch (...) {
+        return false;
+    }
 }
 
 std::vector<ToolDefinition> ToolRegistry::definitions_for(

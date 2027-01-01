@@ -451,20 +451,18 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
         compaction.summary.empty()
             ? full_history
             : build_model_messages(full_history, compaction);
-    {
-        const CompactionConfig ccfg = compaction_config_from_env();
-        if (should_auto_compact(ccfg, last_input_tokens, jcfg.default_model,
-                                full_history.size(),
-                                model_view_char_count(model_history))) {
-            if (run_compaction(client_, jcfg.default_model, full_history,
-                               compaction, ccfg)) {
-                model_history = build_model_messages(full_history, compaction);
-                last_input_tokens = 0;
-                std::lock_guard<std::mutex> lk(mu_);
-                auto& ah = conversations_[conv_id][target_id];
-                ah.compaction = compaction;
-                ah.last_input_tokens = 0;
-            }
+    const CompactionConfig ccfg = compaction_config_from_env();
+    if (should_auto_compact(ccfg, last_input_tokens, jcfg.default_model,
+                            full_history.size(),
+                            model_view_char_count(model_history))) {
+        if (run_compaction(client_, jcfg.default_model, full_history,
+                           compaction, ccfg)) {
+            model_history = build_model_messages(full_history, compaction);
+            last_input_tokens = 0;
+            std::lock_guard<std::mutex> lk(mu_);
+            auto& ah = conversations_[conv_id][target_id];
+            ah.compaction = compaction;
+            ah.last_input_tokens = 0;
         }
     }
     const size_t base_model_count = model_history.size();
@@ -517,6 +515,7 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
     topts.cancel = opts.cancel;
     topts.confirm = opts.confirm;
     topts.on_text_delta = opts.on_text_delta;
+    topts.compaction_config = &ccfg;
     topts.on_event = [&](const RuntimeEvent& ev) {
         if (ev.kind == RuntimeEvent::Kind::ThinkingDelta && !ev.text.empty()) {
             std::lock_guard<std::mutex> lk(trace_mu);
@@ -555,8 +554,10 @@ TurnResult SessionRuntime::run_turn(const std::string& conv_id,
     {
         std::lock_guard<std::mutex> lk(mu_);
         auto& ah = conversations_[conv_id][target_id];
-        if (res.input_tokens > 0) {
-            ah.last_input_tokens = res.input_tokens;
+        const int effective_last_tokens =
+            res.last_input_tokens > 0 ? res.last_input_tokens : res.input_tokens;
+        if (effective_last_tokens > 0) {
+            ah.last_input_tokens = effective_last_tokens;
         }
         // If final_pass had no new messages beyond the last mid-turn checkpoint,
         // still attach captured thinking/tool traces onto the last assistant msg.

@@ -368,3 +368,42 @@ TEST_CASE("CoreRuntime executes native memory and todo tool calls in one turn") 
     tf.conversation_id = c.id;
     CHECK(store.list_todos(t.tenant.id, tf).size() == 1);
 }
+
+TEST_CASE("domain tools classify read-only actions as concurrent-safe and mutations as serialized") {
+    TempDir tmp("conc");
+    TenantStore store;
+    store.open((tmp.path / "tenants.db").string());
+    auto t = store.create_tenant("conc_tenant");
+    auto c = store.create_conversation(t.tenant.id, "conc_conv", "index");
+
+    ToolRegistry reg;
+    DomainToolsConfig cfg;
+    cfg.tenants = &store;
+    cfg.tenant_id = t.tenant.id;
+    cfg.conversation_id = c.id;
+    register_domain_tools(reg, cfg);
+
+    // Read-only actions -> concurrent-safe
+    CHECK(reg.is_concurrent_safe(ToolCall{"1", "memory", R"({"action":"search","query":"foo"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"2", "memory", R"({"action":"list"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"3", "memory", R"({"action":"get","id":1})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"4", "memory", R"({"action":"relations","id":1})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"5", "memory", R"({"action":"scratchpad_read"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"6", "todo", R"({"action":"list"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"7", "schedule", R"({"action":"list"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"8", "schedule", R"({"action":"get","id":1})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"9", "lesson", R"({"action":"list"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"10", "lesson", R"({"action":"search","query":"q"})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"11", "artifact", R"({"action":"get","id":1})"}));
+    CHECK(reg.is_concurrent_safe(ToolCall{"12", "artifact", R"({"action":"list"})"}));
+
+    // Mutating / invalid actions -> serialized (fail closed)
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"13", "memory", R"({"action":"create","type":"note","content":"x"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"14", "memory", R"({"action":"delete","id":1})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"15", "memory", R"({"action":"scratchpad_write","content":"x"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"16", "todo", R"({"action":"add","subject":"x"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"17", "schedule", R"({"action":"create","prompt":"x","schedule":"daily"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"18", "lesson", R"({"action":"create","content":"x"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"19", "artifact", R"({"action":"create","kind":"note","content":"x"})"}));
+    CHECK_FALSE(reg.is_concurrent_safe(ToolCall{"20", "memory", "{"}));
+}
