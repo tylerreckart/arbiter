@@ -2222,6 +2222,88 @@ if(INDEX_BUILD_TESTS)
     arbiter_stage_onnxruntime(unit_core_v2)
     add_test(NAME unit_core_v2 COMMAND unit_core_v2)
 
+    # Hermetic loopback HTTP + SSE integration tests for the v2 CoreRuntime
+    # API server endpoints (/v1/agents, /v1/agents/:id/chat, /v1/orchestrate,
+    # /v1/intent, /v1/reconcile, /v1/conversations/:id/messages).
+    add_executable(unit_api_v2
+        tests/test_api_v2.cpp
+        src/api_server.cpp
+        src/api/auth.cpp
+        src/api/event_logger.cpp
+        src/api/http_request.cpp
+        src/api/http_response.cpp
+        src/api/http_transport.cpp
+        src/api/http_util.cpp
+        src/api/in_flight.cpp
+        src/api/request_id.cpp
+        src/api/sse_stream.cpp
+        src/agent.cpp
+        src/orchestrator.cpp
+        src/constitution.cpp
+        src/advisor.cpp
+        src/advisor_gate.cpp
+        src/presence.cpp
+        src/context_compaction.cpp
+        src/model_catalog.cpp
+        src/model_context.cpp
+        src/decision.cpp
+        src/sandbox.cpp
+        src/idempotency_cache.cpp
+        src/metrics.cpp
+        src/cors.cpp
+        src/event_routing.cpp
+        src/tenant_limiter.cpp
+        src/tenant_store.cpp
+        src/todo_resolve.cpp
+        src/schedule_parser.cpp
+        src/notification_bus.cpp
+        src/request_event_bus.cpp
+        src/scheduler.cpp
+        src/scheduled_task_recovery.cpp
+        src/atomic_file.cpp
+        src/secret_file.cpp
+        src/tui/stream_filter.cpp
+        src/tui/block_parser.cpp
+        src/mcp/types.cpp
+        src/mcp/subprocess.cpp
+        src/mcp/client.cpp
+        src/mcp/manager.cpp
+        src/a2a/types.cpp
+        src/a2a/server.cpp
+        src/a2a/event_translator.cpp
+        src/a2a/sse_reader.cpp
+        src/a2a/http.cpp
+        src/a2a/client.cpp
+        src/a2a/manager.cpp
+    )
+    target_include_directories(unit_api_v2 PRIVATE
+        ${CMAKE_SOURCE_DIR}/include
+        ${CMAKE_SOURCE_DIR}/third_party/doctest
+        ${OPENSSL_INCLUDE_DIR}
+    )
+    target_link_libraries(unit_api_v2 PRIVATE
+        arbiter_core
+        Threads::Threads
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        CURL::libcurl
+        SQLite3::SQLite3
+    )
+    if(OPENSSL_USE_STATIC_LIBS)
+        target_link_libraries(unit_api_v2 PRIVATE ZLIB::ZLIB)
+    endif()
+    if(APPLE)
+        set_target_properties(unit_api_v2 PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH "@loader_path")
+    else()
+        set_target_properties(unit_api_v2 PROPERTIES
+            BUILD_WITH_INSTALL_RPATH TRUE
+            INSTALL_RPATH "$ORIGIN")
+    endif()
+    arbiter_stage_onnxruntime(unit_api_v2)
+    add_test(NAME unit_api_v2 COMMAND unit_api_v2)
+
     # tui_design.cpp includes themes_data.h — wire every unit target that
     # compiles it to the embed generator (same header as the main binary).
     foreach(_t

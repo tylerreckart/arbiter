@@ -674,54 +674,47 @@ std::unique_ptr<Orchestrator> make_reflect_orchestrator(const ApiServerOptions& 
 // blob — and so a stored row whose blob has somehow diverged from its
 // denormalised columns can't lie to the caller.
 std::shared_ptr<JsonValue> agent_record_to_json(const AgentRecord& a) {
-    Constitution c;
     try {
-        c = Constitution::from_json(a.agent_def_json);
+        auto spec = core::AgentSpec::from_json(a.agent_def_json);
+        auto o = json_parse(spec.to_json());
+        auto& m = o->as_object_mut();
+        m["id"]         = jstr(a.agent_id);
+        m["created_at"] = jnum(static_cast<double>(a.created_at));
+        m["updated_at"] = jnum(static_cast<double>(a.updated_at));
+        return o;
     } catch (...) {
-        // Defensive: the only way to land here is a blob that passed
-        // validation at write time but fails today (schema drift after
-        // an upgrade, manual DB poke).  Surface the row metadata so the
-        // caller can still find and replace it.
+        // Defensive: surface metadata for legacy v1 or corrupted rows so the
+        // caller can inspect and PATCH/DELETE them cleanly.
         auto o = jobj();
         auto& m = o->as_object_mut();
-        m["id"]              = jstr(a.agent_id);
-        m["name"]            = jstr(a.name);
-        m["role"]            = jstr(a.role);
-        m["model"]           = jstr(a.model);
-        m["created_at"]      = jnum(static_cast<double>(a.created_at));
-        m["updated_at"]      = jnum(static_cast<double>(a.updated_at));
-        m["agent_def_raw"]   = jstr(a.agent_def_json);
-        m["error"]           = jstr("stored agent_def fails validation — "
-                                     "PATCH a fresh blob to repair");
+        m["id"]            = jstr(a.agent_id);
+        m["name"]          = jstr(a.name);
+        m["role"]          = jstr(a.role);
+        m["model"]         = jstr(a.model);
+        m["created_at"]    = jnum(static_cast<double>(a.created_at));
+        m["updated_at"]    = jnum(static_cast<double>(a.updated_at));
+        m["agent_def_raw"] = jstr(a.agent_def_json);
+        m["error"]         = jstr("stored agent_def is not a valid v2 AgentSpec — "
+                                  "PATCH a v2 definition to upgrade");
         return o;
     }
-    auto o = constitution_to_json(a.agent_id, c);
-    auto& m = o->as_object_mut();
-    m["created_at"] = jnum(static_cast<double>(a.created_at));
-    m["updated_at"] = jnum(static_cast<double>(a.updated_at));
-    return o;
 }
 
-void handle_agents_list(int fd, const ApiServerOptions& opts,
-                         TenantStore& tenants, const Tenant& tenant) {
-    // List the tenant's stored agents + the built-in `index` master.
-    // `index` is always first so callers never have to special-case
-    // its absence in their UI.
-    std::unique_ptr<Orchestrator> orch;
-    try { orch = make_reflect_orchestrator(opts); }
-    catch (const std::exception& e) {
-        log_operator_error("orchestrator init failed", e);
-        auto err = jobj();
-        err->as_object_mut()["error"] = jstr(kTenantInternalError);
-        write_json_response(fd, 500, err);
-        return;
-    }
+std::shared_ptr<JsonValue> builtin_jit_router_agent_json() {
+    core::AgentSpec spec;
+    spec.id = "index";
+    spec.description = "Intent-routed JIT orchestrator";
+    spec.model = core::default_v2_model();
+    spec.instructions = "Synthesizes and dispatches minimal native-tool agents per intent.";
+    spec.tools = {"read_file", "write_file", "list_files", "fetch_url"};
+    return json_parse(spec.to_json());
+}
 
+void handle_agents_list(int fd, const ApiServerOptions& /*opts*/,
+                         TenantStore& tenants, const Tenant& tenant) {
     auto arr = jarr();
     auto& a = arr->as_array_mut();
-    try {
-        a.push_back(constitution_to_json("index", orch->get_constitution("index")));
-    } catch (...) { /* index master always exists; defensive */ }
+    a.push_back(builtin_jit_router_agent_json());
 
     for (auto& rec : tenants.list_agent_records(tenant.id, /*limit=*/200)) {
         a.push_back(agent_record_to_json(rec));
@@ -735,30 +728,11 @@ void handle_agents_list(int fd, const ApiServerOptions& opts,
 }
 
 void handle_agent_get(int fd, const std::string& agent_id,
-                       const ApiServerOptions& opts,
+                       const ApiServerOptions& /*opts*/,
                        TenantStore& tenants, const Tenant& tenant) {
-    // The built-in master short-circuits — every tenant sees the same
-    // `index` constitution, so we don't store it per-tenant.
-    if (agent_id == "index") {
-        std::unique_ptr<Orchestrator> orch;
-        try { orch = make_reflect_orchestrator(opts); }
-        catch (const std::exception& e) {
-            log_operator_error("orchestrator init failed", e);
-            auto err = jobj();
-            err->as_object_mut()["error"] = jstr(kTenantInternalError);
-            write_json_response(fd, 500, err);
-            return;
-        }
-        try {
-            auto& c = orch->get_constitution("index");
-            write_json_response(fd, 200, constitution_to_json("index", c));
-            return;
-        } catch (const std::out_of_range&) {
-            auto err = jobj();
-            err->as_object_mut()["error"] = jstr("index master missing");
-            write_json_response(fd, 500, err);
-            return;
-        }
+    if (agent_id == "index" || agent_id == "auto") {
+        write_json_response(fd, 200, builtin_jit_router_agent_json());
+        return;
     }
 
     auto rec = tenants.get_agent_record(tenant.id, agent_id);
