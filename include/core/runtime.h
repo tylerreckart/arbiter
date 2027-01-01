@@ -14,6 +14,7 @@
 #include "intent_route.h"
 #include "reconcile.h"
 
+#include <atomic>
 #include <functional>
 #include <map>
 #include <memory>
@@ -44,8 +45,13 @@ struct RuntimeEvent {
     std::string tool_name;
     std::string tool_args;
     bool        ok = true;
+    int         stream_id = 0; // unique per run_turn invocation (safe across parallel spawns)
     int         turn = 0;
     int         depth = 0;
+    int         input_tokens = 0;
+    int         output_tokens = 0;
+    bool        has_cost = false;
+    double      cost_usd = 0;
     Intent      intent;        // populated on IntentRouted
 };
 
@@ -55,6 +61,7 @@ struct TurnOptions {
     std::string                  workspace_root;
     int                          depth  = 0;
     bool                         stream = false;
+    std::vector<ContentPart>     user_parts; // optional multimodal parts (e.g. images) for the user message
     std::shared_ptr<CancelToken> cancel;
     ConfirmFn                    confirm;
     StreamCallback               on_text_delta;
@@ -69,6 +76,7 @@ struct TurnResult {
     std::string error_type;
     std::string agent_id;
     std::string model;
+    int         stream_id = 0;
     int         turns_used = 0;
     int         tool_calls_executed = 0;
     int         input_tokens = 0;
@@ -156,10 +164,11 @@ private:
     std::vector<std::string>           profile_order_;
     std::map<std::string, AgentSpec>   profiles_;
 
-    EmbedDecideFn embed_router_;
-    LunaDecideFn  luna_router_;
-    IntentLlmFn   intent_llm_;
-    bool          use_process_embed_router_ = false;
+    EmbedDecideFn    embed_router_;
+    LunaDecideFn     luna_router_;
+    IntentLlmFn      intent_llm_;
+    bool             use_process_embed_router_ = false;
+    std::atomic<int> next_stream_id_{1};
 };
 
 } // namespace arbiter::core

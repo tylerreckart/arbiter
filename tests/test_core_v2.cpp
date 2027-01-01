@@ -3,6 +3,7 @@
 
 #include "core/agent_spec.h"
 #include "core/builtin_tools.h"
+#include "core/cli_runner.h"
 #include "core/jit_synthesizer.h"
 #include "core/runtime.h"
 #include "core/tool_registry.h"
@@ -615,4 +616,70 @@ TEST_CASE("CoreRuntime handles disallowed tool calls, error teardown, and diffic
     CHECK(cheap_spec.model == jcfg.cheap_model);
     CHECK(strong_spec.model == jcfg.strong_model);
 }
+
+TEST_CASE("run_oneshot_v2 loads v2 profiles, skips legacy v1 files, and runs native tool loops") {
+    TempWorkspace ws;
+    fs::path agents_dir = ws.path / "agents";
+    fs::create_directories(agents_dir);
+
+    // Valid v2 AgentSpec profile.
+    {
+        AgentSpec s;
+        s.id = "helper";
+        s.description = "Workspace helper";
+        s.model = "openrouter/openai/gpt-4o-mini";
+        s.tools = {"read_file", "write_file"};
+        std::ofstream f(agents_dir / "helper.json");
+        f << s.to_json();
+    }
+    // Legacy v1 constitution file -> must be skipped silently without crashing.
+    {
+        std::ofstream f(agents_dir / "legacy.json");
+        f << R"({"id":"legacy","rules":["old rule"],"personality":"verbose"})";
+    }
+
+    auto loaded = load_agent_specs_dir(agents_dir.string());
+    REQUIRE(loaded.size() == 1);
+    CHECK(loaded[0].id == "helper");
+
+    ApiClient client({});
+    int step = 0;
+    client.set_scripted_transport(
+        [&](const ApiRequest& req, bool streaming, const StreamCallback* on_delta) -> ApiResponse {
+            ApiResponse r;
+            r.ok = true;
+            if (step++ == 0) {
+                CHECK(req.model == "openrouter/anthropic/claude-sonnet-4-6");
+                r.tool_calls = {ToolCall{
+                    "cli_w", "write_file",
+                    R"({"path":"cli_out.txt","content":"from --send v2"})",
+                }};
+            } else {
+                r.content = "Wrote cli_out.txt";
+                if (streaming && on_delta && *on_delta) {
+                    (*on_delta)("Wrote ");
+                    (*on_delta)("cli_out.txt");
+                }
+            }
+            return r;
+        });
+
+    OneshotOptions opts;
+    opts.agent_id = "helper";
+    opts.message = "write cli_out.txt";
+    opts.model = "openrouter/anthropic/claude-sonnet-4-6";
+    opts.agents_dir = agents_dir.string();
+    opts.workspace_root = ws.str();
+    opts.allow_fetch = false;
+    opts.allow_host_exec = false;
+    opts.stream = true;
+
+    std::string streamed;
+    auto res = run_oneshot_v2(client, opts, [&](const std::string& d) { streamed += d; });
+    REQUIRE(res.ok);
+    CHECK(res.agent_id == "helper");
+    CHECK(streamed == "Wrote cli_out.txt");
+    CHECK(fs::exists(ws.path / "cli_out.txt"));
+}
+
 

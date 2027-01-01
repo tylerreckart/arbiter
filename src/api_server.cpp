@@ -19,7 +19,15 @@
 #include "api/sse_stream.h"
 
 #include "advisor.h"
+#include "core/agent_spec.h"
+#include "core/builtin_tools.h"
+#include "core/cli_runner.h"
+#include "core/jit_synthesizer.h"
+#include "core/runtime.h"
+#include "core/tool_registry.h"
+#include "embed_route.h"
 #include "intent.h"
+#include "intent_route.h"
 #include "reconcile.h"
 #include "commands.h"
 #include "config.h"
@@ -666,54 +674,47 @@ std::unique_ptr<Orchestrator> make_reflect_orchestrator(const ApiServerOptions& 
 // blob — and so a stored row whose blob has somehow diverged from its
 // denormalised columns can't lie to the caller.
 std::shared_ptr<JsonValue> agent_record_to_json(const AgentRecord& a) {
-    Constitution c;
     try {
-        c = Constitution::from_json(a.agent_def_json);
+        auto spec = core::AgentSpec::from_json(a.agent_def_json);
+        auto o = json_parse(spec.to_json());
+        auto& m = o->as_object_mut();
+        m["id"]         = jstr(a.agent_id);
+        m["created_at"] = jnum(static_cast<double>(a.created_at));
+        m["updated_at"] = jnum(static_cast<double>(a.updated_at));
+        return o;
     } catch (...) {
-        // Defensive: the only way to land here is a blob that passed
-        // validation at write time but fails today (schema drift after
-        // an upgrade, manual DB poke).  Surface the row metadata so the
-        // caller can still find and replace it.
+        // Defensive: surface metadata for legacy v1 or corrupted rows so the
+        // caller can inspect and PATCH/DELETE them cleanly.
         auto o = jobj();
         auto& m = o->as_object_mut();
-        m["id"]              = jstr(a.agent_id);
-        m["name"]            = jstr(a.name);
-        m["role"]            = jstr(a.role);
-        m["model"]           = jstr(a.model);
-        m["created_at"]      = jnum(static_cast<double>(a.created_at));
-        m["updated_at"]      = jnum(static_cast<double>(a.updated_at));
-        m["agent_def_raw"]   = jstr(a.agent_def_json);
-        m["error"]           = jstr("stored agent_def fails validation — "
-                                     "PATCH a fresh blob to repair");
+        m["id"]            = jstr(a.agent_id);
+        m["name"]          = jstr(a.name);
+        m["role"]          = jstr(a.role);
+        m["model"]         = jstr(a.model);
+        m["created_at"]    = jnum(static_cast<double>(a.created_at));
+        m["updated_at"]    = jnum(static_cast<double>(a.updated_at));
+        m["agent_def_raw"] = jstr(a.agent_def_json);
+        m["error"]         = jstr("stored agent_def is not a valid v2 AgentSpec — "
+                                  "PATCH a v2 definition to upgrade");
         return o;
     }
-    auto o = constitution_to_json(a.agent_id, c);
-    auto& m = o->as_object_mut();
-    m["created_at"] = jnum(static_cast<double>(a.created_at));
-    m["updated_at"] = jnum(static_cast<double>(a.updated_at));
-    return o;
 }
 
-void handle_agents_list(int fd, const ApiServerOptions& opts,
-                         TenantStore& tenants, const Tenant& tenant) {
-    // List the tenant's stored agents + the built-in `index` master.
-    // `index` is always first so callers never have to special-case
-    // its absence in their UI.
-    std::unique_ptr<Orchestrator> orch;
-    try { orch = make_reflect_orchestrator(opts); }
-    catch (const std::exception& e) {
-        log_operator_error("orchestrator init failed", e);
-        auto err = jobj();
-        err->as_object_mut()["error"] = jstr(kTenantInternalError);
-        write_json_response(fd, 500, err);
-        return;
-    }
+std::shared_ptr<JsonValue> builtin_jit_router_agent_json() {
+    core::AgentSpec spec;
+    spec.id = "index";
+    spec.description = "Intent-routed JIT orchestrator";
+    spec.model = core::default_v2_model();
+    spec.instructions = "Synthesizes and dispatches minimal native-tool agents per intent.";
+    spec.tools = {"read_file", "write_file", "list_files", "fetch_url"};
+    return json_parse(spec.to_json());
+}
 
+void handle_agents_list(int fd, const ApiServerOptions& /*opts*/,
+                         TenantStore& tenants, const Tenant& tenant) {
     auto arr = jarr();
     auto& a = arr->as_array_mut();
-    try {
-        a.push_back(constitution_to_json("index", orch->get_constitution("index")));
-    } catch (...) { /* index master always exists; defensive */ }
+    a.push_back(builtin_jit_router_agent_json());
 
     for (auto& rec : tenants.list_agent_records(tenant.id, /*limit=*/200)) {
         a.push_back(agent_record_to_json(rec));
@@ -727,30 +728,11 @@ void handle_agents_list(int fd, const ApiServerOptions& opts,
 }
 
 void handle_agent_get(int fd, const std::string& agent_id,
-                       const ApiServerOptions& opts,
+                       const ApiServerOptions& /*opts*/,
                        TenantStore& tenants, const Tenant& tenant) {
-    // The built-in master short-circuits — every tenant sees the same
-    // `index` constitution, so we don't store it per-tenant.
-    if (agent_id == "index") {
-        std::unique_ptr<Orchestrator> orch;
-        try { orch = make_reflect_orchestrator(opts); }
-        catch (const std::exception& e) {
-            log_operator_error("orchestrator init failed", e);
-            auto err = jobj();
-            err->as_object_mut()["error"] = jstr(kTenantInternalError);
-            write_json_response(fd, 500, err);
-            return;
-        }
-        try {
-            auto& c = orch->get_constitution("index");
-            write_json_response(fd, 200, constitution_to_json("index", c));
-            return;
-        } catch (const std::out_of_range&) {
-            auto err = jobj();
-            err->as_object_mut()["error"] = jstr("index master missing");
-            write_json_response(fd, 500, err);
-            return;
-        }
+    if (agent_id == "index" || agent_id == "auto") {
+        write_json_response(fd, 200, builtin_jit_router_agent_json());
+        return;
     }
 
     auto rec = tenants.get_agent_record(tenant.id, agent_id);
@@ -896,16 +878,23 @@ parse_agent_def_body(const HttpRequest& req,
     }
 
     ParsedAgentDef p;
-    p.agent_id       = agent_id;
-    p.canonical_json = json_serialize(*def);
+    p.agent_id = agent_id;
+    // Inject the resolved agent_id (e.g. from PATCH /v1/agents/:id URL) before
+    // parsing so callers may omit a duplicate "id" inside agent_def.
+    auto def_with_id = jobj();
+    def_with_id->as_object_mut() = def->as_object();
+    def_with_id->as_object_mut()["id"] = jstr(agent_id);
+    p.canonical_json = json_serialize(*def_with_id);
 
     try {
-        Constitution c = Constitution::from_json(p.canonical_json);
-        p.name  = c.name;
-        p.role  = c.role;
-        p.model = c.model;
+        core::AgentSpec spec = core::AgentSpec::from_json(p.canonical_json);
+        spec.id = agent_id;
+        p.name           = spec.id;
+        p.role           = spec.description;
+        p.model          = spec.model;
+        p.canonical_json = spec.to_json();
     } catch (const std::exception& e) {
-        err_msg = std::string("invalid agent_def: ") + e.what();
+        err_msg = std::string("invalid v2 agent_def: ") + e.what();
         return std::nullopt;
     }
     return p;
@@ -3558,6 +3547,8 @@ void handle_cancel(int fd, const HttpRequest& req,
             // Tenant isolation: cross-tenant ids surface as 404, never
             // as a successful cancel of another tenant's stream.
             if (it->second.orch) it->second.orch->cancel();
+            if (it->second.cancel_token) it->second.cancel_token->request_cancel();
+            if (it->second.client) it->second.client->cancel();
             if (it->second.cancel_flag) it->second.cancel_flag->store(true);
             cancelled = true;
         }
@@ -3757,7 +3748,8 @@ void handle_request_events(int fd, const std::string& request_id,
         });
 
     // Drain — exit when we've delivered the terminal envelope.
-    using clock = std::chrono::steady_clock;
+    // Use system_clock so wait_until calls pthread_cond_timedwait (GCC 11 libtsan).
+    using clock = std::chrono::system_clock;
     auto next_heartbeat = clock::now() + std::chrono::seconds(30);
     while (!saw_terminal.load() || true) {
         RequestEventEnvelope ev;
@@ -4772,32 +4764,25 @@ void handle_intent_classify(int fd, const HttpRequest& req,
             if (!e.id.empty() && e.id != "index") in.roster.push_back(std::move(e));
         }
     } else {
-        // Tenant catalog first (same ids API orch can actually dispatch),
-        // then agents_dir for TUI-style file agents. Tenant id wins on clash.
+        // Tenant v2 catalog first, then v2 files in agents_dir, falling back
+        // to the built-in JIT intent roster when no static profiles exist.
         for (const auto& rec : tenants.list_agent_records_for_routing(tenant.id)) {
             try {
-                auto c = Constitution::from_json(rec.agent_def_json);
-                IntentRosterEntry e{rec.agent_id, c.role, c.goal, c.capabilities};
-                if (!e.id.empty() && e.id != "index")
-                    in.roster.push_back(std::move(e));
+                auto spec = core::AgentSpec::from_json(rec.agent_def_json);
+                if (!spec.id.empty() && spec.id != "index")
+                    in.roster.push_back(core::to_roster_entry(spec));
             } catch (...) {}
         }
-        if (!opts.agents_dir.empty() && fs::is_directory(opts.agents_dir)) {
-            for (auto& entry : fs::directory_iterator(opts.agents_dir)) {
-                if (entry.path().extension() != ".json") continue;
-                try {
-                    auto c = Constitution::from_file(entry.path().string());
-                    std::string id = file_backed_agent_id(
-                        c, entry.path().stem().string());
-                    if (id.empty() || id == "index") continue;
-                    bool dup = false;
-                    for (const auto& existing : in.roster) {
-                        if (existing.id == id) { dup = true; break; }
-                    }
-                    if (!dup)
-                        in.roster.push_back({id, c.role, c.goal, c.capabilities});
-                } catch (...) {}
+        for (const auto& spec : core::load_agent_specs_dir(opts.agents_dir)) {
+            if (spec.id.empty() || spec.id == "index") continue;
+            bool dup = false;
+            for (const auto& existing : in.roster) {
+                if (existing.id == spec.id) { dup = true; break; }
             }
+            if (!dup) in.roster.push_back(core::to_roster_entry(spec));
+        }
+        if (in.roster.empty()) {
+            in.roster = core::default_jit_intent_roster();
         }
     }
     if (in.roster.size() > kIntentRosterMax) {
@@ -4808,7 +4793,10 @@ void handle_intent_classify(int fd, const HttpRequest& req,
         return;
     }
 
-    IntentConfig cfg = standalone_intent_config(master_constitution().intent);
+    IntentConfig cfg;
+    cfg.mode = "heuristic";
+    cfg.min_confidence = 0.8;
+    cfg.apply_routing = true;
     if (auto ic = body->get("intent"); ic && ic->is_object()) {
         cfg.mode = ic->get_string("mode", cfg.mode);
         cfg.min_confidence = ic->get_number("min_confidence", cfg.min_confidence);
@@ -4830,28 +4818,33 @@ void handle_intent_classify(int fd, const HttpRequest& req,
     if (cfg.min_confidence < 0.0) cfg.min_confidence = 0.0;
     if (cfg.min_confidence > 1.0) cfg.min_confidence = 1.0;
 
-    std::unique_ptr<Orchestrator> orch;
+    std::unique_ptr<ApiClient> client;
     try {
-        orch = std::make_unique<Orchestrator>(opts.api_keys);
+        client = std::make_unique<ApiClient>(opts.api_keys);
+        client->set_circuit_breaker(opts.circuit_breaker);
+        client->set_metrics(opts.metrics);
+        if (opts.scripted_transport) {
+            client->set_scripted_transport(opts.scripted_transport);
+        }
     } catch (const std::exception& e) {
-        log_operator_error("orchestrator init failed", e);
+        log_operator_error("intent client init failed", e);
         auto err = jobj();
         err->as_object_mut()["error"] = jstr(kTenantInternalError);
         write_json_response(fd, 500, err);
         return;
     }
 
+    auto cancel_token = std::make_shared<CancelToken>();
     const std::string request_id = new_request_id();
-    InFlightScope in_flight_scope(in_flight, request_id, orch.get(), tenant.id);
-    TenantPreflight preflight{TenantGate::create(tenants, tenant),
-                              orch->client()};
+    InFlightScope in_flight_scope(in_flight, request_id, client.get(),
+                                  cancel_token, tenant.id);
+    TenantPreflight preflight{TenantGate::create(tenants, tenant), *client};
 
     IntentLlmFn llm;
     bool llm_rate_limited = false;
     int llm_retry_after = 1;
     if (cfg.mode == "hybrid" || cfg.mode == "llm") {
-        std::string model = cfg.model;
-        if (model.empty()) model = orch->get_constitution("index").advisor.model;
+        std::string model = cfg.model.empty() ? core::default_v2_model() : cfg.model;
         if (!model.empty()) {
             llm = [&](const std::string& user_prompt) -> std::string {
                 if (intent_llm_limiter) {
@@ -4862,13 +4855,14 @@ void handle_intent_classify(int fd, const HttpRequest& req,
                         return {};
                     }
                 }
+                RequestCancelScope scope(*client, cancel_token);
                 ApiRequest req;
                 req.model = model;
                 req.max_tokens = 512;
                 req.include_temperature = false;
                 req.system_prompt = default_intent_prompt();
                 req.messages = {{"user", user_prompt}};
-                ApiResponse resp = orch->client().complete(req);
+                ApiResponse resp = client->complete(req);
                 if (!resp.ok) return {};
                 return resp.content;
             };
@@ -5031,6 +5025,15 @@ void handle_reconcile_cancel(int fd, const std::string& request_id,
     handle_cancel(fd, fake, in_flight, tenant);
     tenants.try_cancel_reconcile_run(tenant.id, request_id);
 }
+
+std::shared_ptr<mcp::Manager> make_mcp_manager(
+    const ApiServerOptions& opts,
+    const std::function<void(const std::string&)>& log_error);
+MCPInvoker make_mcp_invoker_callback(std::shared_ptr<mcp::Manager> mcp_mgr);
+ExecInvoker make_exec_invoker_callback(const ApiServerOptions& opts,
+                                        int64_t tenant_id,
+                                        Orchestrator* orch);
+SearchInvoker make_search_invoker_callback(const ApiServerOptions& opts);
 
 void handle_reconcile_post(int fd, const HttpRequest& req,
                            TenantStore& tenants, Tenant tenant_in,
@@ -5249,26 +5252,30 @@ void handle_reconcile_post(int fd, const HttpRequest& req,
     persist_reconcile_row(tenants, tenant.id, request_id, spec, nullptr, "running");
 
     std::atomic<bool> cancel_flag{false};
-    std::unique_ptr<Orchestrator> jit_orch;
+    std::unique_ptr<ApiClient> jit_client;
+    std::shared_ptr<CancelToken> jit_cancel;
     if (spec.mode == "ensure") {
         try {
-            jit_orch = std::make_unique<Orchestrator>(opts.api_keys);
-            jit_orch->client().set_circuit_breaker(opts.circuit_breaker);
-            jit_orch->client().set_metrics(opts.metrics);
+            jit_client = std::make_unique<ApiClient>(opts.api_keys);
+            jit_client->set_circuit_breaker(opts.circuit_breaker);
+            jit_client->set_metrics(opts.metrics);
+            if (opts.scripted_transport) {
+                jit_client->set_scripted_transport(opts.scripted_transport);
+            }
+            jit_cancel = std::make_shared<CancelToken>();
         } catch (const std::exception& e) {
-            log_operator_error("reconcile orchestrator init failed", e);
+            log_operator_error("reconcile v2 client init failed", e);
             auto err = jobj();
             err->as_object_mut()["error"] = jstr(kTenantInternalError);
             write_json_response(fd, 500, err);
             return;
         }
     }
-    InFlightScope in_flight_scope(in_flight, request_id, jit_orch.get(),
-                                  tenant.id, &cancel_flag);
+    InFlightScope in_flight_scope(in_flight, request_id, jit_client.get(),
+                                  jit_cancel, tenant.id, &cancel_flag);
     std::optional<TenantPreflight> jit_preflight;
-    if (jit_orch) {
-        jit_preflight.emplace(TenantGate::create(tenants, tenant),
-                              jit_orch->client());
+    if (jit_client) {
+        jit_preflight.emplace(TenantGate::create(tenants, tenant), *jit_client);
     }
 
     SseStream sse(fd);
@@ -5370,95 +5377,77 @@ void handle_reconcile_post(int fd, const HttpRequest& req,
         return false;
     };
 
-    if (jit_orch) {
-        Orchestrator* orch = jit_orch.get();
-        wire_orchestrator_tools(*orch, opts, tenants, tenant.id,
-                                /*conversation_id=*/0);
-        const std::string ws_root = spec.workspace.root;
-        orch->set_workspace_root_provider([ws_root]() { return ws_root; });
-        orch->set_write_interceptor(
-            [ws_root](const std::string& path, const std::string& content) {
-                return cmd_write(path, content, ws_root);
-            });
-        orch->set_artifact_reader(
-            [ws_root](const std::string& path, int64_t, int64_t) {
-                ArtifactReadResult ar;
-                if (path.empty()) {
-                    ar.body = "ERR: path required";
-                    return ar;
-                }
-                std::string werr;
-                auto root = canonical_workspace_root(ws_root, &werr);
-                if (root.empty()) {
-                    ar.body = "ERR: " + (werr.empty() ? "workspace unavailable" : werr);
-                    return ar;
-                }
-                // Reuse /write path safety by attempting a bounded read
-                // of a relative path under the workspace.
-                std::error_code ec;
-                std::filesystem::path abs =
-                    std::filesystem::path(root) / path;
-                auto canon = std::filesystem::weakly_canonical(abs, ec);
-                if (ec || !path_within_canonical_root(root, canon.string())) {
-                    ar.body = "ERR: path escapes workspace";
-                    return ar;
-                }
-                if (!std::filesystem::is_regular_file(canon, ec)) {
-                    ar.body = "ERR: not a file";
-                    return ar;
-                }
-                std::ifstream in(canon, std::ios::binary);
-                if (!in) {
-                    ar.body = "ERR: cannot read";
-                    return ar;
-                }
-                std::ostringstream ss;
-                ss << in.rdbuf();
-                ar.body = ss.str();
-                ar.media_type = "text/plain";
-                return ar;
-            });
+    ReconcileResult result;
+    if (jit_client) {
+        core::ToolRegistry reg;
+        core::BuiltinToolsConfig bcfg;
+        bcfg.allow_fs_read = !spec.workspace.root.empty();
+        bcfg.allow_fetch = true;
+        if (opts.sandbox) {
+            bcfg.allow_host_exec = false;
+            if (auto exec_inv = make_exec_invoker_callback(opts, tenant.id, nullptr)) {
+                bcfg.exec_invoker = std::move(exec_inv);
+            }
+        } else {
+            // Leave exec_invoker null for host exec so builtin_tools calls
+            // cmd_exec(cmd, /*confirmed=*/false), enforcing the destructive-
+            // command and shell-pipeline approval gate.
+            bcfg.allow_host_exec = opts.host_exec_enabled && !opts.sandbox_enabled;
+        }
+        if (auto search_inv = make_search_invoker_callback(opts)) {
+            bcfg.search_invoker = std::move(search_inv);
+        }
+        auto mcp_mgr = make_mcp_manager(opts, [](const std::string&) {});
+        if (mcp_mgr && !mcp_mgr->server_names().empty()) {
+            bcfg.mcp_invoker = make_mcp_invoker_callback(mcp_mgr);
+        }
+        core::register_builtin_tools(reg, bcfg);
 
-        TenantStore* store = &tenants;
-        hooks.agent_known = [store, tenant_id](const std::string& agent_id) {
-            return store->get_agent_record(tenant_id, agent_id).has_value();
-        };
-        hooks.agent_turn = [orch, store, tenant_id](
-                               const ReconcileAgentCover& cover,
-                               const StateContract&,
-                               const std::string&,
-                               std::atomic<bool>* cancel) {
-            ReconcileAgentTurn out;
-            out.agent_id = cover.agent_id;
-            out.clone_id = cover.clone_id;
-            if (cancel && cancel->load()) {
-                out.ok = false;
-                out.note = "canceled";
-                return out;
-            }
-            auto rec = store->get_agent_record(tenant_id, cover.agent_id);
-            if (!rec) {
-                out.ok = false;
-                out.note = "unknown agent";
-                return out;
-            }
-            Constitution cfg;
+        IntentRouteConfig rcfg = intent_route_config_from_env();
+        core::JitConfig jcfg;
+        jcfg.default_model = core::default_v2_model();
+        jcfg.cheap_model   = rcfg.cheap_model;
+        jcfg.strong_model  = rcfg.strong_model;
+
+        IntentConfig icfg;
+        icfg.mode = "heuristic";
+
+        core::CoreRuntime rt(*jit_client, std::move(reg), jcfg, icfg, rcfg);
+
+        // Register any tenant-stored v2 AgentSpec profiles; legacy v1 blobs
+        // are skipped cleanly and uncovered clauses synthesize JIT workers.
+        for (const auto& rec : tenants.list_agent_records_for_routing(tenant.id)) {
             try {
-                cfg = Constitution::from_json(rec->agent_def_json);
-            } catch (const std::exception& e) {
-                out.ok = false;
-                out.note = std::string("bad constitution: ") + e.what();
-                return out;
-            }
-            ApiResponse resp = orch->run_ephemeral(
-                cover.agent_id, std::move(cfg), cover.prompt, cover.prompt);
-            out.ok = resp.ok;
-            out.note = resp.ok ? resp.content : resp.error;
-            return out;
-        };
-    }
+                rt.register_profile(core::AgentSpec::from_json(rec.agent_def_json));
+            } catch (...) {}
+        }
 
-    ReconcileResult result = run_reconcile(spec, hooks);
+        core::TurnOptions topts;
+        topts.workspace_root = spec.workspace.root;
+        topts.cancel = jit_cancel;
+        topts.on_event = [&sse](const core::RuntimeEvent& ev) {
+            if (ev.kind == core::RuntimeEvent::Kind::ToolStart ||
+                ev.kind == core::RuntimeEvent::Kind::ToolEnd) {
+                auto p = jobj();
+                auto& m = p->as_object_mut();
+                m["agent"] = jstr(ev.agent_id);
+                m["phase"] = jstr(ev.kind == core::RuntimeEvent::Kind::ToolStart
+                                      ? "started" : "finished");
+                m["id"]    = jstr(ev.tool_call_id);
+                m["tool"]  = jstr(ev.tool_name);
+                m["args"]  = jstr(ev.tool_args);
+                if (ev.kind == core::RuntimeEvent::Kind::ToolEnd) {
+                    m["ok"] = jbool(ev.ok);
+                    m["output"] = jstr(ev.text);
+                }
+                sse.emit("tool_call", p);
+            }
+        };
+
+        result = rt.reconcile(spec, std::move(hooks), topts);
+    } else {
+        result = run_reconcile(spec, hooks);
+    }
     persist_reconcile_row(tenants, tenant.id, request_id, spec, &result);
 
     {
@@ -5605,7 +5594,8 @@ void handle_notifications_stream(int fd, TenantStore& tenants, Tenant tenant,
     };
 
     // Heartbeat every 30s so reverse proxies don't time the connection out.
-    using clock = std::chrono::steady_clock;
+    // Use system_clock so wait_until calls pthread_cond_timedwait (GCC 11 libtsan).
+    using clock = std::chrono::system_clock;
     auto next_heartbeat = clock::now() + std::chrono::seconds(30);
 
     while (client_alive.load()) {
@@ -8713,6 +8703,8 @@ void handle_a2a_tasks_cancel(int fd,
         auto it = in_flight.by_id.find(task_id);
         if (it != in_flight.by_id.end() && it->second.tenant_id == tenant.id) {
             if (it->second.orch) it->second.orch->cancel();
+            if (it->second.cancel_token) it->second.cancel_token->request_cancel();
+            if (it->second.client) it->second.client->cancel();
             if (it->second.cancel_flag) it->second.cancel_flag->store(true);
             cancelled_in_flight = true;
         }
@@ -8976,7 +8968,8 @@ void handle_a2a_tasks_resubscribe(int fd,
             }
         });
 
-    using clock = std::chrono::steady_clock;
+    // Use system_clock so wait_until calls pthread_cond_timedwait (GCC 11 libtsan).
+    using clock = std::chrono::system_clock;
     auto next_heartbeat = clock::now() + std::chrono::seconds(30);
     while (true) {
         RequestEventEnvelope ev;
@@ -9523,10 +9516,8 @@ void handle_orchestrate(int fd, const HttpRequest& req,
         return;
     }
 
-    // Pre-validate agent_def early (before opening the SSE stream).  Also
-    // catches the "can't override master" case up front so the error is
-    // a clean JSON 400, not an SSE frame wedged into a half-written stream.
-    std::optional<Constitution> parsed_cfg;
+    // Pre-validate inline v2 agent_def early (before opening the SSE stream).
+    std::optional<core::AgentSpec> parsed_spec;
     if (agent_def) {
         if (agent_id == "index") {
             auto err = jobj();
@@ -9537,11 +9528,12 @@ void handle_orchestrate(int fd, const HttpRequest& req,
             return;
         }
         try {
-            parsed_cfg = Constitution::from_json(json_serialize(*agent_def));
+            parsed_spec = core::AgentSpec::from_json(json_serialize(*agent_def));
+            parsed_spec->id = agent_id;
         } catch (const std::exception& e) {
             auto err = jobj();
             err->as_object_mut()["error"] =
-                jstr(std::string("invalid agent_def: ") + e.what());
+                jstr(std::string("invalid v2 agent_def: ") + e.what());
             write_json_response(fd, 400, err);
             return;
         }
@@ -9654,24 +9646,19 @@ void handle_orchestrate(int fd, const HttpRequest& req,
         return;
     }
 
-    // Per-request Orchestrator + InFlight registration BEFORE SSE headers.
-    // Concurrent API calls don't share agent history or callback state —
-    // each request is a fresh universe.  Registering before write_headers()
-    // means an admin kill-switch that lands in the init window (or right
-    // after headers) can cancel(); orch-init failure still returns a clean
-    // JSON body because headers are not on the wire yet.
-    //
-    // The API path does NOT load agent .json definitions from disk.  It
-    // does install the tenant's stored agent catalog (`POST /v1/agents`)
-    // onto every per-request orchestrator so /agent and /parallel can
-    // reference siblings by id without re-sending their constitutions.
-    // Inline `agent_def` from the request body still wins on a colliding
-    // id — useful for one-off ephemeral agents and mid-thread overrides.
-    std::unique_ptr<Orchestrator> orch;
+    // Per-request v2 ApiClient + CancelToken + InFlight registration BEFORE
+    // SSE headers so admin kill-switch and /v1/requests/:id/cancel reach it.
+    std::unique_ptr<ApiClient> client;
+    auto cancel_token = std::make_shared<CancelToken>();
     try {
-        orch = std::make_unique<Orchestrator>(opts.api_keys);
+        client = std::make_unique<ApiClient>(opts.api_keys);
+        client->set_circuit_breaker(opts.circuit_breaker);
+        client->set_metrics(opts.metrics);
+        if (opts.scripted_transport) {
+            client->set_scripted_transport(opts.scripted_transport);
+        }
     } catch (const std::exception& e) {
-        log_operator_error("orchestrator init failed", e);
+        log_operator_error("v2 api client init failed", e);
         if (request_status_created) {
             const int64_t completed = static_cast<int64_t>(
                 std::chrono::duration_cast<std::chrono::seconds>(
@@ -9687,11 +9674,10 @@ void handle_orchestrate(int fd, const HttpRequest& req,
         write_json_response(fd, 500, err);
         return;
     }
-    auto* orch_ptr = orch.get();
-    InFlightScope in_flight_scope(in_flight, request_id, orch_ptr, tenant.id);
+    InFlightScope in_flight_scope(in_flight, request_id, client.get(),
+                                  cancel_token, tenant.id);
 
-    // Final kill-switch after InFlight registration, still ahead of SSE
-    // headers — closes the window between construction and write_headers().
+    // Final kill-switch after InFlight registration, still ahead of SSE headers.
     if (!refresh_active_tenant(tenants, tenant)) {
         if (request_status_created) {
             const int64_t completed = static_cast<int64_t>(
@@ -9707,24 +9693,14 @@ void handle_orchestrate(int fd, const HttpRequest& req,
         return;
     }
 
-    // Arm preflight before catalog load / conversation hydration — those
-    // paths can call the provider (e.g. fold_compaction_gap) before
-    // send_streaming.  Capture id/hash by value for /parallel safety.
-    TenantPreflight preflight{TenantGate::create(tenants, tenant),
-                              orch->client()};
+    TenantPreflight preflight{TenantGate::create(tenants, tenant), *client};
 
-    // Begin the SSE response.
     SseStream sse(fd);
     sse.write_headers();
 
     const auto start_time = std::chrono::steady_clock::now();
-
-    // Server-side event logger so every error path below logs to stderr
-    // alongside its SSE frame.
     EventLogger logger(opts.log_verbose, request_id, tenant.name);
 
-    // Metrics: classify the route from the entry-point arguments
-    // (handle_orchestrate is the shared backend for three URL paths).
     const std::string metrics_route =
         conversation_id > 0 ? "messages" :
         !agent_override.empty() ? "agent_chat" : "orchestrate";
@@ -9749,8 +9725,6 @@ void handle_orchestrate(int fd, const HttpRequest& req,
         opts.metrics->inc_in_flight(tenant.id);
     }
 
-    // Wire durable SSE persistence + live-tail broadcast.  request_status
-    // was created before SSE headers when persistence is enabled.
     const bool persist_events = persist_events_pre;
     if (persist_events && request_status_created) {
         sse.set_persistence(&tenants, request_event_bus,
@@ -9789,89 +9763,175 @@ void handle_orchestrate(int fd, const HttpRequest& req,
         }
     };
 
-    // Memory is tenant-scoped so /mem commands can never leak between
-    // accounts.  set_memory_dir is kept as a no-op fallback path for
-    // any code that still expects a filesystem location, but the
-    // canonical scratchpad storage is now the agent_scratchpad table
-    // wired below.
-    if (!opts.memory_root.empty()) {
-        orch->set_memory_dir(opts.memory_root + "/t" +
-                              std::to_string(tenant.id));
+    // File-write interceptor: enforces file_max_bytes, writes to sandbox when
+    // configured, and emits SSE `file` frames so clients receive artifacts.
+    std::atomic<size_t> bytes_captured{0};
+    const size_t cap = opts.file_max_bytes;
+    SandboxManager* sandbox_mgr = opts.sandbox;
+    const int64_t sandbox_tid = tenant.id;
+    auto write_interceptor =
+        [&emit, &bytes_captured, cap, sandbox_mgr, sandbox_tid,
+         agent_id](const std::string& path,
+                   const std::string& content) -> std::string {
+        const size_t size = content.size();
+        if (!try_reserve_file_bytes(bytes_captured, size, cap)) {
+            return "ERR: per-response file-size cap (" + std::to_string(cap) +
+                   " bytes) reached — this file was NOT included in the "
+                   "response.";
+        }
+        std::string sandbox_suffix = ", not persisted)";
+        if (sandbox_mgr) {
+            std::string werr;
+            if (!sandbox_mgr->write_to_workspace(sandbox_tid, path, content, werr)) {
+                release_file_bytes(bytes_captured, size);
+                return "ERR: sandbox write failed for '" + path + "': " + werr;
+            }
+            sandbox_suffix = "; also saved to /workspace/" + path + " in sandbox)";
+        }
+        auto p = jobj();
+        auto& m = p->as_object_mut();
+        m["path"]     = jstr(path);
+        m["size"]     = jnum(static_cast<double>(size));
+        m["encoding"] = jstr("utf-8");
+        m["content"]  = jstr(content);
+        m["agent"]    = jstr(agent_id);
+        m["depth"]    = jnum(0);
+        emit("file", p);
+        return "OK: captured " + std::to_string(size) +
+               " bytes for '" + path + "' (streamed to client" + sandbox_suffix;
+    };
+
+    std::string tenant_workspace_root;
+    if (sandbox_mgr) {
+        tenant_workspace_root = sandbox_mgr->ensure_workspace(tenant.id);
     }
 
-    // DB-backed file-scratchpad bridge.  /mem read|write|clear and
-    // /mem shared read|write|clear all flow through here, scoped to
-    // this request's tenant.  Without this callback the dispatcher
-    // would fall back to the filesystem path — fine for the CLI/REPL
-    // (which doesn't have a tenant), but the API path always wires it.
-    orch->set_memory_scratchpad(
-        make_memory_scratchpad_callback(tenant.id, &tenants));
+    core::ToolRegistry reg;
+    core::BuiltinToolsConfig bcfg;
+    // Never expose read_file / list_files without a tenant-owned workspace
+    // root (otherwise empty workspace_root would resolve to the server CWD).
+    bcfg.allow_fs_read = !tenant_workspace_root.empty();
+    bcfg.write_interceptor = write_interceptor;
+    bcfg.allow_fetch = true;
+    if (sandbox_mgr) {
+        bcfg.allow_host_exec = false;
+        if (auto exec_inv = make_exec_invoker_callback(opts, tenant.id, nullptr)) {
+            bcfg.exec_invoker = std::move(exec_inv);
+        }
+    } else {
+        // Leave exec_invoker null for host exec so builtin_tools calls
+        // cmd_exec(cmd, /*confirmed=*/false), preserving the destructive-
+        // command and shell-pipeline rejection gate without blocking writes.
+        bcfg.allow_host_exec = opts.host_exec_enabled && !opts.sandbox_enabled;
+    }
+    if (auto search_inv = make_search_invoker_callback(opts)) {
+        bcfg.search_invoker = std::move(search_inv);
+    }
+    auto mcp_mgr = make_mcp_manager(opts,
+        [&log_error](const std::string& m) { log_error(m); });
+    if (mcp_mgr && !mcp_mgr->server_names().empty()) {
+        bcfg.mcp_invoker = make_mcp_invoker_callback(mcp_mgr);
+    }
+    core::register_builtin_tools(reg, bcfg);
 
-    // Install the tenant's stored catalog first so /agent and /parallel
-    // can resolve sibling ids during this turn.  A blob whose JSON has
-    // gone bad (schema drift after an upgrade, manual DB poke) gets
-    // skipped with a log line — the rest of the catalog still loads.
-    // Extra-fetch the targeted id when it fell off the newest-200 page
-    // (same gap GET /v1/agents/:id does not have).
+    const std::string model_override = body->get_string("model", "");
+    IntentRouteConfig rcfg = intent_route_config_from_env();
+    core::JitConfig jcfg;
+    jcfg.default_model = !model_override.empty() ? model_override : core::default_v2_model();
+    jcfg.cheap_model   = rcfg.cheap_model;
+    jcfg.strong_model  = rcfg.strong_model;
+
+    IntentConfig icfg;
+    icfg.mode = "heuristic";
+
+    core::CoreRuntime rt(*client, std::move(reg), jcfg, icfg, rcfg);
+
+    // Load tenant-stored v2 AgentSpec profiles (skipping any legacy v1 rows).
     {
         const auto records = tenants.list_agent_records_for_dispatch(
             tenant.id, agent_id);
         for (const auto& rec : records) {
             try {
-                auto cfg = Constitution::from_json(rec.agent_def_json);
-                if (orch->has_agent(rec.agent_id)) orch->remove_agent(rec.agent_id);
-                orch->create_agent(rec.agent_id, std::move(cfg));
-            } catch (const std::exception& e) {
-                log_error("skipping stored agent '" + rec.agent_id + "' for tenant "
-                           + std::to_string(tenant.id) + ": " + e.what());
+                auto spec = core::AgentSpec::from_json(rec.agent_def_json);
+                if (!model_override.empty()) spec.model = model_override;
+                rt.register_profile(std::move(spec));
+            } catch (...) {
+                // Skip non-v2 rows cleanly.
             }
         }
     }
 
-    // Install the inline agent definition (pre-validated above, so this
-    // can't throw the user-visible errors — any failure now is internal
-    // and surfaces as an SSE `error` event).  Inline wins over the stored
-    // catalog when ids collide.
-    if (parsed_cfg) {
-        if (orch->has_agent(agent_id)) orch->remove_agent(agent_id);
-        orch->create_agent(agent_id, std::move(*parsed_cfg));
-    } else if (agent_id != "index" && !orch->has_agent(agent_id)) {
-        // No inline agent_def, no snapshot, no stored catalog row, and
-        // the caller didn't ask for the master.  Surface a clean SSE
-        // error so the caller knows what to send next time.
-        log_error("agent_def required for agent '" + agent_id + "' — no "
-                  "stored agent with this id for the tenant.  Send `agent_def` "
-                  "in the request body, POST it once to /v1/agents, or address "
-                  "'index' (the master orchestrator) instead.");
+    const bool is_auto_agent = (agent_id.empty() || agent_id == "index" ||
+                                agent_id == "auto" || agent_id == "jit");
+    if (parsed_spec) {
+        core::AgentSpec inline_spec = *parsed_spec;
+        if (!model_override.empty()) inline_spec.model = model_override;
+        rt.register_profile(std::move(inline_spec));
+    } else if (!is_auto_agent && !rt.find_profile(agent_id)) {
+        log_error("v2 agent_def required for agent '" + agent_id +
+                  "' — no stored v2 AgentSpec with this id for the tenant. "
+                  "Send `agent_def` in the request body, POST it to /v1/agents, "
+                  "or omit `agent` / use 'auto' for intent-routed JIT dispatch.");
         abort_sse_turn("agent not found", "not_found");
         return;
     }
 
-    // Voice-channel requests (Intercom, phone, ESP): spoken overlay on the
-    // ingress agent and sticky routing so TTS is not handed a compressed
-    // specialist.  Does not rewrite the stored user message.
-    if (channel == "voice") {
-        orch->set_ingress_channel("voice");
-        try {
-            orch->get_agent(agent_id).config_mut().channel = "voice";
-        } catch (const std::exception&) {
-            // Ingress missing is already reported above.
-        }
+    if (!client->has_scripted_transport() &&
+        router_mode_from_env() != RouterMode::Heuristic &&
+        EmbeddingRouter::instance().ready()) {
+        rt.set_use_process_embed_router(true);
     }
 
-    // ── Conversation thread resumption ──────────────────────────────────
-    // When this request belongs to a stored conversation, replay prior
-    // messages into the agent so the model sees the full history, then
-    // append the user's new message to the DB.  Persistence of the
-    // assistant's response happens after send_streaming returns (below).
-    // If the turn fails or returns early, the prepared-turn guard rolls
-    // the user row back so retries do not accumulate unmatched prompts.
+    // Hydrate conversation history when bound to a stored conversation.
+    std::vector<Message> conv_history;
     int64_t prepared_user_message_id = 0;
     if (conversation_id > 0) {
-        if (!prepare_blocking_conversation_turn(
-                *orch, tenants, tenant.id, conversation_id,
-                agent_id, message, request_id, log_error,
-                &prepared_user_message_id)) {
+        try {
+            auto prior = tenants.list_messages_tail(
+                tenant.id, conversation_id, /*limit=*/100);
+            int64_t reused_user_id = 0;
+            if (!prior.empty() && prior.back().role == "user" &&
+                prior.back().content == message) {
+                reused_user_id = prior.back().id;
+                prior.pop_back();
+            }
+            std::vector<int64_t> hist_ids;
+            conv_history.reserve(prior.size());
+            hist_ids.reserve(prior.size());
+            for (const auto& pm : prior) {
+                Message hm;
+                hm.role = pm.role;
+                hm.content = pm.content;
+                conv_history.push_back(std::move(hm));
+                hist_ids.push_back(pm.id);
+            }
+            // Restore any saved compaction summary covering older turns beyond
+            // the 100-message tail so long threads retain earlier facts.
+            try {
+                const std::string blob =
+                    tenants.get_conversation_compaction_json(tenant.id, conversation_id);
+                if (!blob.empty()) {
+                    auto parsed = json_parse(blob);
+                    CompactionState st = compaction_from_json(parsed.get());
+                    if (!st.summary.empty()) {
+                        const CompactionConfig ccfg = compaction_config_from_env();
+                        remap_compaction_onto_history(
+                            st, conv_history, ccfg.keep_messages, &hist_ids);
+                        conv_history = build_model_messages(conv_history, st);
+                    }
+                }
+            } catch (...) {
+                // Best-effort compaction summary restore.
+            }
+            if (reused_user_id > 0) {
+                prepared_user_message_id = reused_user_id;
+            } else {
+                auto row = tenants.append_message(
+                    tenant.id, conversation_id, "user", message,
+                    /*input_tokens=*/0, /*output_tokens=*/0, request_id);
+                prepared_user_message_id = row.id;
+            }
+        } catch (...) {
             abort_sse_turn("conversation history could not be loaded");
             return;
         }
@@ -9879,354 +9939,7 @@ void handle_orchestrate(int fd, const HttpRequest& req,
     BlockingConversationTurnGuard prepared_turn(
         tenants, tenant.id, conversation_id, prepared_user_message_id);
 
-    // Helper: stamp every outbound event with the current turn's
-    // (agent, stream_id, depth).  Read lazily at emit time because each
-    // turn runs inside its own StreamScope; this lets the same callback
-    // serve master + delegated + parallel children without threading the
-    // ids explicitly.
-    auto stamp = [orch_ptr](std::shared_ptr<JsonValue>& p) {
-        auto& m = p->as_object_mut();
-        m["agent"]     = jstr(orch_ptr->current_stream_agent());
-        m["stream_id"] = jnum(static_cast<double>(orch_ptr->current_stream_id()));
-        m["depth"]     = jnum(static_cast<double>(orch_ptr->current_stream_depth()));
-    };
-
-    // File-write interceptor — captures content to the SSE stream so the
-    // client sees every generated file regardless of where the bytes
-    // also live.  When the sandbox is wired, persist to the workspace
-    // first; only then emit the SSE `file` event.  Releasing the
-    // per-response size cap after emit would free budget while those
-    // bytes remain in the response.  Once the cap is exceeded, further
-    // writes are rejected with an ERR.
-    std::atomic<size_t> bytes_captured{0};
-    const size_t cap = opts.file_max_bytes;
-    SandboxManager* sandbox_mgr = opts.sandbox;
-    const int64_t sandbox_tid   = tenant.id;
-    auto write_interceptor =
-        [&emit, &bytes_captured, cap, stamp,
-         sandbox_mgr, sandbox_tid](const std::string& path,
-                                    const std::string& content) -> std::string {
-        size_t size = content.size();
-        if (!try_reserve_file_bytes(bytes_captured, size, cap)) {
-            return "ERR: per-response file-size cap (" + std::to_string(cap) +
-                   " bytes) reached — this file was NOT included in the "
-                   "response.  Reduce the file size or split across requests.";
-        }
-
-        // Persist to the sandbox BEFORE the SSE `file` emit.  Releasing
-        // the reservation after the payload has already streamed would
-        // free cap budget while those bytes remain in the response, so
-        // later /write calls could exceed file_max_bytes.
-        std::string sandbox_suffix = ", not persisted)";
-        if (sandbox_mgr) {
-            std::string werr;
-            if (!sandbox_mgr->write_to_workspace(
-                    sandbox_tid, path, content, werr)) {
-                release_file_bytes(bytes_captured, size);
-                return "ERR: sandbox write failed for '" + path +
-                       "': " + werr;
-            }
-            sandbox_suffix = "; also saved to /workspace/" + path +
-                             " in sandbox)";
-        }
-
-        auto p = jobj();
-        auto& m = p->as_object_mut();
-        m["path"]     = jstr(path);
-        m["size"]     = jnum(static_cast<double>(size));
-        m["encoding"] = jstr("utf-8");
-        m["content"]  = jstr(content);
-        stamp(p);
-        emit("file", p);
-
-        return "OK: captured " + std::to_string(size) +
-               " bytes for '" + path + "' (streamed to client" +
-               sandbox_suffix;
-    };
-    orch->set_write_interceptor(write_interceptor);
-    orch->set_exec_disabled(opts.exec_disabled);
-    if (auto exec_inv = make_exec_invoker_callback(opts, tenant.id, orch_ptr)) {
-        orch->set_exec_invoker(std::move(exec_inv));
-    }
-    orch->client().set_circuit_breaker(opts.circuit_breaker);
-    orch->client().set_metrics(opts.metrics);
-
-    // Real-time read window into structured memory.  Bound to this request's
-    // tenant so /mem entries|entry|search inside any agent turn (master or
-    // delegated) sees only that tenant's graph entries.  Subagents inherit
-    // the reader through Orchestrator's member, so depth-2 calls are scoped
-    // identically without an extra plumb-through.
-    const int64_t reader_tenant_id = tenant.id;
-    // Captured by value so /mem entry can compute whether a linked
-    // artifact lives in the active conversation (no via= needed) or
-    // elsewhere (suggest the via=mem:<mid> form).  0 ⇒ no active
-    // conversation (raw /v1/orchestrate); any artifact link is
-    // therefore cross-conversation by definition.
-    const int64_t reader_conversation_id = conversation_id;
-    auto reader_conv_fn = [reader_conversation_id]() {
-        return reader_conversation_id;
-    };
-    orch->set_structured_memory_reader(
-        make_structured_memory_reader_callback(
-            tenants, reader_tenant_id, reader_conv_fn, orch_ptr));
-
-    // Structured-memory writer.  Tenant-scoped (mirrors the reader); writes
-    // land directly in the curated graph and are visible to subsequent
-    // reads on the next turn.  /mem add entry requires a non-empty body
-    // (passed in as `body`) — the dispatcher rejects empty bodies before
-    // the request reaches us, so by the time we see it we can trust the
-    // body is meaningful synthesised text.
-    orch->set_structured_memory_writer(
-        make_structured_memory_writer_callback(
-            tenants, reader_tenant_id, reader_conv_fn, orch_ptr));
-
-    // ── MCP session manager ───────────────────────────────────────────
-    // One Manager per request; subprocesses spawn lazily on first /mcp
-    // reference and die when the orchestrator's `mcp_mgr` shared_ptr
-    // falls out of scope (which happens at the end of this function or
-    // when the InFlightScope unwinds on cancel).  The manager lives
-    // beyond the orchestrator only via the invoker capture — when the
-    // captured lambda is destroyed, so is the manager.
-    auto mcp_mgr = make_mcp_manager(opts,
-        [&log_error](const std::string& m) { log_error(m); });
-    orch->set_mcp_invoker(make_mcp_invoker_callback(mcp_mgr));
-
-    // ── A2A remote-agent delegation ───────────────────────────────────
-    // Wire the /a2a slash command so the master orchestrator (and any
-    // delegated sub-agent) can call out to remote A2A agents listed in
-    // opts.a2a_agents_path.  See make_a2a_invoker for the subcommand
-    // surface.  The Manager's lifetime is owned by the captured lambda;
-    // it dies when the orchestrator does.  Auto-routing injects remote
-    // agents into the master's roster so /agent and /a2a call sit side
-    // by side in the routing menu.
-    {
-        Orchestrator::RemoteRosterProvider roster_cb;
-        if (auto a2a_inv = make_a2a_invoker(opts, &roster_cb)) {
-            orch->set_a2a_invoker(std::move(a2a_inv));
-            if (roster_cb) orch->set_remote_roster_provider(std::move(roster_cb));
-        }
-    }
-
-    // ── Scheduler bridge ──────────────────────────────────────────────
-    // /schedule resolves through this callback at every depth.  The
-    // task's conversation_id is snapshotted from the request context —
-    // this is what lets a scheduled run land its work in the same
-    // thread the agent originally scheduled it from.
-    orch->set_scheduler_invoker(
-        make_scheduler_invoker_callback(tenants, tenant.id, reader_conv_fn));
-
-    // ── Todo bridge ──────────────────────────────────────────────────
-    // /todo resolves through this callback.  Pinned to the request's
-    // conversation_id (or 0 = unscoped for raw /v1/orchestrate) so
-    // /todo list scopes to the active thread by default.
-    orch->set_todo_invoker(
-        make_todo_invoker_callback(tenants, tenant.id, reader_conv_fn));
-
-    // ── Lesson bridge ────────────────────────────────────────────────
-    // /lesson resolves through this callback.  Lessons are agent-scoped
-    // (not conversation-scoped) — they follow the agent's identity
-    // across every conversation in the tenant.
-    orch->set_lesson_invoker(
-        make_lesson_invoker_callback(tenants, tenant.id));
-
-    // ── Web search ────────────────────────────────────────────────────
-    // /search <query> [top=N] dispatches against the configured provider.
-    // Only "brave" is implemented in v1; an unrecognised provider returns
-    // ERR rather than silently doing the wrong thing.  Captures the key
-    // by value so a future request that reloads ApiServerOptions doesn't
-    // race the in-flight lambda.
-    if (auto search_inv = make_search_invoker_callback(opts)) {
-        orch->set_search_invoker(std::move(search_inv));
-    }
-    // No key / unsupported provider ⇒ leave the invoker null; the
-    // dispatcher returns its own ERR with a useful message.
-
-    // ── Artifact store bridges ────────────────────────────────────────
-    // Wire /write --persist, /read, and /list against TenantStore +
-    // the active conversation_id.  When the request didn't come in
-    // through a conversation (e.g. raw /v1/orchestrate without a thread),
-    // the writer/reader/lister stay null — the agent's slash dispatchers
-    // surface a clear "no conversation context" warning + ephemeral
-    // fallback for /write --persist.
-    if (conversation_id > 0) {
-        orch->set_artifact_writer(
-            make_artifact_writer_callback(tenant.id, reader_conv_fn, &tenants));
-        ArtifactReader base_reader =
-            make_artifact_reader_callback(tenant.id, reader_conv_fn, &tenants);
-        ArtifactLister base_lister =
-            make_artifact_lister_callback(tenant.id, reader_conv_fn, &tenants);
-        // Sandbox fallback for path-form /read and /list: when the
-        // artifact store doesn't have a hit (or the conversation has
-        // no artifacts) but the tenant's workspace does, serve the
-        // bytes from there.  Artifact-id reads bypass the fallback
-        // because the workspace has no concept of an artifact id; it's
-        // purely path-keyed.
-        if (sandbox_mgr) {
-            const int64_t stid = tenant.id;
-            orch->set_artifact_reader(
-                [base_reader, sandbox_mgr, stid](
-                    const std::string& path, int64_t aid,
-                    int64_t via) -> ArtifactReadResult {
-                    ArtifactReadResult r = base_reader(path, aid, via);
-                    const bool is_err = r.body.size() >= 4 &&
-                                        r.body.compare(0, 4, "ERR:") == 0;
-                    if (!is_err || aid != 0 || path.empty()) return r;
-                    std::string content, mime, werr;
-                    if (sandbox_mgr->read_from_workspace(stid, path,
-                            content, mime, werr)) {
-                        ArtifactReadResult w;
-                        w.body       = std::move(content);
-                        w.media_type = std::move(mime);
-                        return w;
-                    }
-                    return r;
-                });
-            orch->set_artifact_lister(
-                [base_lister, sandbox_mgr, stid]() -> std::string {
-                    std::string out = base_lister();
-                    std::string ws  = sandbox_mgr->list_workspace(stid);
-                    if (ws.empty()) return out;
-                    if (!out.empty() && out.back() != '\n') out += '\n';
-                    out += "\n[sandbox workspace]\n";
-                    out += ws;
-                    return out;
-                });
-        } else {
-            orch->set_artifact_reader(std::move(base_reader));
-            orch->set_artifact_lister(std::move(base_lister));
-        }
-    } else if (sandbox_mgr) {
-        // Raw /v1/orchestrate (no conversation_id) but sandbox is wired:
-        // /read and /list still work against the workspace.  /write
-        // --persist remains a no-op (no artifact store w/o a thread).
-        const int64_t stid = tenant.id;
-        orch->set_artifact_reader(
-            [sandbox_mgr, stid](const std::string& path, int64_t aid,
-                                int64_t /*via*/) -> ArtifactReadResult {
-                ArtifactReadResult r;
-                if (aid != 0) {
-                    r.body = "ERR: /read #<id> requires a conversation; this "
-                             "request has none.  Use /read <path> against "
-                             "the sandbox workspace instead.";
-                    return r;
-                }
-                std::string content, mime, werr;
-                if (!sandbox_mgr->read_from_workspace(stid, path,
-                        content, mime, werr)) {
-                    r.body = "ERR: " + werr;
-                    return r;
-                }
-                r.body       = std::move(content);
-                r.media_type = std::move(mime);
-                return r;
-            });
-        orch->set_artifact_lister(
-            [sandbox_mgr, stid]() -> std::string {
-                std::string ws = sandbox_mgr->list_workspace(stid);
-                if (ws.empty()) return std::string{};
-                return "[sandbox workspace]\n" + ws;
-            });
-    }
-
-    // ── Fleet lifecycle ────────────────────────────────────────────────
-    // stream_start/stream_end bracket each turn; consumers open a UI slot
-    // on stream_start and close it on stream_end.  Fires at every depth
-    // — master, delegated, parallel children.  stream_start_cb itself is
-    // installed further below so it can also populate the master filter's
-    // shared-state capture (used by filter.flush() after StreamScope unwinds).
-    // stream_end is wired further down (after the master's StreamFilter is
-    // constructed) so the handler can flush buffered text before emitting
-    // the SSE `stream_end` frame — otherwise the last buffered line arrives
-    // after stream_end and the consumer has to special-case out-of-order
-    // deltas.
-
-    // Sub-agent text streaming.  Fires for every clean delta produced by
-    // a delegated turn (depth > 0); master-depth deltas continue to flow
-    // through send_streaming's cb (wired further down) so we don't double-
-    // emit.  Each delta arrives already stripped of /cmd lines by an
-    // orchestrator-side StreamFilter, tagged with this turn's (agent,
-    // stream_id).  Multiple parallel children may call this concurrently
-    // — SseStream's internal mutex serializes frame writes so the events
-    // interleave safely on the wire.
-    orch->set_agent_stream_callback(
-        [&emit](const std::string& agent, int sid, const std::string& delta) {
-            auto p = jobj();
-            auto& m = p->as_object_mut();
-            m["agent"]     = jstr(agent);
-            m["stream_id"] = jnum(static_cast<double>(sid));
-            m["delta"]     = jstr(delta);
-            // depth omitted for sub-agent text by historical convention; the
-            // logger reads it as 0 if absent which is correct enough for a
-            // glance — the structured `done` event has the canonical depth.
-            emit("text", p);
-        });
-
-    // agent_start still fires for delegated turns (just before the API call).
-    // Keep it so consumers can distinguish "turn opened" (stream_start) from
-    // "API call about to go out" (agent_start) — different timings once
-    // we add pre-call checks.
-    orch->set_agent_start_callback([&emit, stamp](const std::string&) {
-        auto p = jobj();
-        stamp(p);
-        emit("agent_start", p);
-    });
-    orch->set_tool_status_callback(
-        [&emit, stamp](const ToolActivityEvent& ev) {
-            // Preserve existing SSE `tool_call` = completion semantics.
-            if (ev.phase != ToolActivityEvent::Phase::Finished) return;
-            auto p = jobj();
-            auto& m = p->as_object_mut();
-            m["tool"] = jstr(ev.label);
-            m["ok"]   = jbool(ev.ok);
-            stamp(p);
-            emit("tool_call", p);
-        });
-    orch->set_cost_callback(
-        [&emit, orch_ptr, stamp](const std::string& id,
-                                 const std::string& model,
-                                 const ApiResponse& resp) {
-            auto p = jobj();
-            auto& m = p->as_object_mut();
-            m["agent"]         = jstr(id);
-            m["model"]         = jstr(model);
-            m["input_tokens"]  = jnum(static_cast<double>(resp.input_tokens));
-            m["output_tokens"] = jnum(static_cast<double>(resp.output_tokens));
-            if (resp.cache_read_tokens > 0)
-                m["cache_read_tokens"]   = jnum(static_cast<double>(resp.cache_read_tokens));
-            if (resp.cache_creation_tokens > 0)
-                m["cache_create_tokens"] = jnum(static_cast<double>(resp.cache_creation_tokens));
-            m["stream_id"] = jnum(static_cast<double>(orch_ptr->current_stream_id()));
-            m["depth"]     = jnum(static_cast<double>(orch_ptr->current_stream_depth()));
-            emit("token_usage", p);
-        });
-    // progress_callback fires at depth>0 with the sub-agent's full turn
-    // output — the "completed delegation" signal for the caller.  Still
-    // useful alongside streamed text: if the consumer wants to show the
-    // final assistant message cleanly (no token-by-token reconstruction),
-    // this event delivers the full assembled body once per turn.
-    orch->set_progress_callback(
-        [&emit, orch_ptr](const std::string& id, const std::string& content) {
-            auto p = jobj();
-            auto& m = p->as_object_mut();
-            m["agent"]     = jstr(id);
-            m["stream_id"] = jnum(static_cast<double>(orch_ptr->current_stream_id()));
-            m["depth"]     = jnum(static_cast<double>(orch_ptr->current_stream_depth()));
-            m["content"]   = jstr(content);
-            emit("sub_agent_response", p);
-        });
-    // API mode has no interactive user and no TUI panes — deny any prompt
-    // for confirmation and refuse /pane so the agent's tool-result block
-    // tells it to adapt.
-    orch->set_confirm_callback([](const ConfirmRequest&) { return false; });
-    orch->set_pane_spawner(
-        [](const std::string&, const std::string&) -> std::string {
-            return "ERR: /pane unavailable in API mode — use /agent for "
-                   "synchronous delegation.";
-        });
-
-    // Kickoff event carries the preview of the caller's message back so
-    // consumers can correlate streams in logs.  `request_id` is the handle
-    // the client uses to call POST /v1/requests/:id/cancel.
+    // Kickoff event.
     {
         auto p = jobj();
         auto& m = p->as_object_mut();
@@ -10241,178 +9954,147 @@ void handle_orchestrate(int fd, const HttpRequest& req,
         emit("request_received", p);
     }
 
-    // The master agent's own streamed text arrives with /cmd lines
-    // (/agent, /fetch, /write blocks, etc.) embedded in the prose.  Run
-    // it through the same StreamFilter the TUI uses so clients get
-    // clean narrative text — tool invocations still surface as separate
-    // structured events via the callbacks registered above.
-    //
-    // Capture the master's (agent, stream_id) via a shared_ptr populated
-    // by stream_start_cb at depth 0.  Reading from the orchestrator's
-    // thread-local getters would work during the turn but return defaults
-    // during filter.flush() at end-of-request — StreamScope unwinds before
-    // we drain the final buffered line.
-    auto master_agent = std::make_shared<std::string>(agent_id);
-    auto master_sid   = std::make_shared<int>(0);
-    orch->set_stream_start_callback(
-        [&emit, master_sid, master_agent](const std::string& id, int sid, int depth) {
-            if (depth == 0) {
-                *master_sid   = sid;
-                *master_agent = id;
-            }
-            auto p = jobj();
-            auto& m = p->as_object_mut();
-            m["agent"]     = jstr(id);
-            m["stream_id"] = jnum(static_cast<double>(sid));
-            m["depth"]     = jnum(static_cast<double>(depth));
-            emit("stream_start", p);
-        });
-
-    Config cfg;   // cfg.verbose defaults to false, which is what we want
-    StreamFilter filter(cfg,
-        [&emit, master_sid, master_agent](const std::string& chunk) {
-            auto p = jobj();
-            auto& m = p->as_object_mut();
-            m["agent"]     = jstr(*master_agent);
-            m["stream_id"] = jnum(static_cast<double>(*master_sid));
-            m["depth"]     = jnum(0);
-            m["delta"]     = jstr(chunk);
-            emit("text", p);
-        });
-    orch->set_stream_iteration_boundary_callback([&filter]() {
-        filter.flush();
-        filter.reset();
-    });
-
-    // Wired here (not further up) so the handler can drain the master's
-    // line buffer before stream_end lands on the wire.  Non-master streams
-    // don't use this filter; flushing it for them is a no-op.
-    orch->set_stream_end_callback(
-        [&emit, &filter, master_sid](const std::string& id, int sid,
-                                     Orchestrator::StreamEndStatus status) {
-            if (sid == *master_sid) filter.flush();
-            auto p = jobj();
-            auto& m = p->as_object_mut();
-            const bool ok = status == Orchestrator::StreamEndStatus::Ok;
-            const char* label =
-                status == Orchestrator::StreamEndStatus::Cancelled ? "cancelled"
-                : ok ? "ok" : "failed";
-            m["agent"]     = jstr(id);
-            m["stream_id"] = jnum(static_cast<double>(sid));
-            m["ok"]        = jbool(ok);
-            m["status"]    = jstr(label);
-            emit("stream_end", p);
-        });
-
-    // Advisor gate halt — sibling of stream_end so SSE clients can show
-    // the halt reason out-of-band from the agent's normal text deltas.
-    // Fires before stream_end (which arrives with ok=false).
-    orch->set_escalation_callback(
-        [&emit](const std::string& id, int sid, const std::string& reason) {
-            auto p = jobj();
-            auto& m = p->as_object_mut();
-            m["agent"]     = jstr(id);
-            m["stream_id"] = jnum(static_cast<double>(sid));
-            m["reason"]    = jstr(reason);
-            emit("escalation", p);
-        });
-
-    // Advisor activity — every consult and gate decision flows through
-    // here.  Verbose logger renders these to stderr; SSE clients can
-    // surface gate reasoning in their UI.  Distinct from `escalation`,
-    // which fires only on terminal HALTs.
-    orch->set_advisor_event_callback(
-        [&emit](const Orchestrator::AdvisorEvent& ev) {
-            auto p = jobj();
-            auto& m = p->as_object_mut();
-            m["agent"]     = jstr(ev.agent_id);
-            m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
-            m["kind"]      = jstr(ev.kind);
-            if (!ev.detail.empty())  m["detail"]  = jstr(ev.detail);
-            if (!ev.preview.empty()) m["preview"] = jstr(ev.preview);
-            if (ev.malformed)        m["malformed"] = jbool(true);
-            emit("advisor", p);
-        });
-
-    orch->set_presence_event_callback(
-        [&emit](const Orchestrator::PresenceEvent& ev) {
-            auto p = jobj();
-            auto& m = p->as_object_mut();
-            m["watcher"] = jstr(ev.watcher_id);
-            m["agent"]   = jstr(ev.working_agent_id);
-            m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
-            m["kind"]    = jstr(ev.kind);
-            if (!ev.detail.empty()) m["detail"] = jstr(ev.detail);
-            if (ev.malformed)       m["malformed"] = jbool(true);
-            emit("presence", p);
-        });
-
-    orch->set_intent_callback(
-        [&emit](const Orchestrator::IntentEvent& ev) {
-            auto p = jobj();
-            auto& m = p->as_object_mut();
-            m["kind"] = jstr(ev.intent.kind.empty() ? "unknown" : ev.intent.kind);
-            m["confidence"] = jnum(ev.intent.confidence);
-            m["source"] = jstr(ev.intent.source);
-            m["target_agent"] = jstr(ev.intent.target_agent);
-            m["applied"] = jbool(ev.applied);
-            m["requested_agent"] = jstr(ev.requested_agent);
-            m["applied_agent"] = jstr(ev.applied_agent);
-            if (!ev.intent.brief.empty()) {
-                std::string preview = ev.intent.brief;
-                if (preview.size() > 160) {
-                    preview.resize(157);
-                    preview += "...";
-                }
-                m["brief"] = jstr(preview);
-            }
-            m["todo_seed_count"] = jnum(static_cast<double>(ev.intent.todo_seeds.size()));
-            m["plan_seed_count"] = jnum(static_cast<double>(ev.intent.plan_seeds.size()));
-            if (ev.intent.llm_used) m["llm_used"] = jbool(true);
-            if (ev.intent.malformed) m["malformed"] = jbool(true);
-            emit("intent", p);
-        });
-
-    // Kill-switch re-check immediately before provider I/O.  Admin
-    // disable/rotate during post-SSE setup (catalog load, history
-    // hydration, callback wiring) calls Orchestrator::cancel(), but
-    // ApiClient::stream()/complete() clear the cancelled flag at call
-    // entry — so cancel alone is not enough.  Re-reading disabled /
-    // api_key_hash here refuses the turn before any upstream traffic.
     if (!refresh_active_tenant(tenants, tenant)) {
         log_error("missing or invalid bearer token");
-        auto done = jobj();
-        auto& m = done->as_object_mut();
-        m["ok"]         = jbool(false);
-        m["error"]      = jstr("missing or invalid bearer token");
-        m["error_code"] = jstr("unauthorized");
-        m["tenant_id"]  = jnum(static_cast<double>(tenant.id));
-        m["request_id"] = jstr(request_id);
-        emit("done", done);
-        sse.close();
-        if (request_status_created) {
-            const int64_t completed = static_cast<int64_t>(
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::system_clock::now().time_since_epoch())
-                    .count());
-            tenants.update_request_status(
-                request_id, std::optional<std::string>("failed"), completed,
-                std::optional<std::string>("tenant disabled"),
-                std::nullopt);
-        }
+        abort_sse_turn("missing or invalid bearer token", "unauthorized");
         return;
     }
 
     try {
-        if (auto hint = body->get_string("intent_source", ""); !hint.empty())
-            orch->set_intent_source_hint(std::move(hint));
-        auto resp = orch->send_streaming(agent_id, std::move(message_parts),
-            [&filter](const std::string& chunk) { filter.feed(chunk); },
-            original_query);
-        filter.flush();
+        core::TurnOptions topts;
+        topts.stream = true;
+        topts.cancel = cancel_token;
+        topts.user_parts = std::move(message_parts);
+        if (!tenant_workspace_root.empty()) {
+            topts.workspace_root = tenant_workspace_root;
+        }
+        topts.on_event = [&emit, &agent_id](const core::RuntimeEvent& ev) {
+            switch (ev.kind) {
+                case core::RuntimeEvent::Kind::IntentRouted: {
+                    auto p = jobj();
+                    auto& m = p->as_object_mut();
+                    m["kind"] = jstr(ev.intent.kind.empty() ? "unknown" : ev.intent.kind);
+                    m["confidence"] = jnum(ev.intent.confidence);
+                    m["source"] = jstr(ev.intent.source);
+                    m["target_agent"] = jstr(ev.intent.target_agent);
+                    m["applied"] = jbool(!ev.intent.target_agent.empty());
+                    m["requested_agent"] = jstr(agent_id);
+                    m["applied_agent"] = jstr(ev.intent.target_agent.empty()
+                                              ? agent_id : ev.intent.target_agent);
+                    emit("intent", p);
+                    break;
+                }
+                case core::RuntimeEvent::Kind::AgentSpawned: {
+                    auto p = jobj();
+                    auto& m = p->as_object_mut();
+                    m["agent"] = jstr(ev.agent_id);
+                    m["model"] = jstr(ev.model);
+                    m["depth"] = jnum(static_cast<double>(ev.depth));
+                    emit("agent.spawned", p);
+                    break;
+                }
+                case core::RuntimeEvent::Kind::AgentTeardown: {
+                    auto p = jobj();
+                    auto& m = p->as_object_mut();
+                    m["agent"] = jstr(ev.agent_id);
+                    m["model"] = jstr(ev.model);
+                    m["depth"] = jnum(static_cast<double>(ev.depth));
+                    m["ok"]    = jbool(ev.ok);
+                    emit("agent.teardown", p);
+                    break;
+                }
+                case core::RuntimeEvent::Kind::TurnStart: {
+                    auto p = jobj();
+                    auto& m = p->as_object_mut();
+                    m["agent"]     = jstr(ev.agent_id);
+                    m["model"]     = jstr(ev.model);
+                    m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
+                    m["depth"]     = jnum(static_cast<double>(ev.depth));
+                    emit("stream_start", p);
+                    break;
+                }
+                case core::RuntimeEvent::Kind::TextDelta: {
+                    auto p = jobj();
+                    auto& m = p->as_object_mut();
+                    m["agent"]     = jstr(ev.agent_id);
+                    m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
+                    m["depth"]     = jnum(static_cast<double>(ev.depth));
+                    m["delta"]     = jstr(ev.text);
+                    emit("text", p);
+                    break;
+                }
+                case core::RuntimeEvent::Kind::ThinkingDelta: {
+                    auto p = jobj();
+                    auto& m = p->as_object_mut();
+                    m["agent"]     = jstr(ev.agent_id);
+                    m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
+                    m["depth"]     = jnum(static_cast<double>(ev.depth));
+                    m["delta"]     = jstr(ev.text);
+                    emit("thinking", p);
+                    break;
+                }
+                case core::RuntimeEvent::Kind::ToolStart: {
+                    auto p = jobj();
+                    auto& m = p->as_object_mut();
+                    m["agent"]     = jstr(ev.agent_id);
+                    m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
+                    m["depth"]     = jnum(static_cast<double>(ev.depth));
+                    m["phase"]     = jstr("started");
+                    m["id"]        = jstr(ev.tool_call_id);
+                    m["tool"]      = jstr(ev.tool_name);
+                    m["args"]      = jstr(ev.tool_args);
+                    emit("tool_call", p);
+                    break;
+                }
+                case core::RuntimeEvent::Kind::ToolEnd: {
+                    auto p = jobj();
+                    auto& m = p->as_object_mut();
+                    m["agent"]          = jstr(ev.agent_id);
+                    m["stream_id"]      = jnum(static_cast<double>(ev.stream_id));
+                    m["depth"]          = jnum(static_cast<double>(ev.depth));
+                    m["phase"]          = jstr("finished");
+                    m["id"]             = jstr(ev.tool_call_id);
+                    m["tool"]           = jstr(ev.tool_name);
+                    m["args"]           = jstr(ev.tool_args);
+                    m["ok"]             = jbool(ev.ok);
+                    m["output"]         = jstr(ev.text);
+                    m["result_preview"] = jstr(ev.text);
+                    emit("tool_call", p);
+                    break;
+                }
+                case core::RuntimeEvent::Kind::TurnEnd: {
+                    if (ev.input_tokens > 0 || ev.output_tokens > 0 || ev.has_cost) {
+                        auto tp = jobj();
+                        auto& tm = tp->as_object_mut();
+                        tm["agent"]         = jstr(ev.agent_id);
+                        tm["model"]         = jstr(ev.model);
+                        tm["stream_id"]     = jnum(static_cast<double>(ev.stream_id));
+                        tm["depth"]         = jnum(static_cast<double>(ev.depth));
+                        tm["input_tokens"]  = jnum(static_cast<double>(ev.input_tokens));
+                        tm["output_tokens"] = jnum(static_cast<double>(ev.output_tokens));
+                        if (ev.has_cost) tm["cost_usd"] = jnum(ev.cost_usd);
+                        emit("token_usage", tp);
+                    }
+                    auto p = jobj();
+                    auto& m = p->as_object_mut();
+                    m["agent"]     = jstr(ev.agent_id);
+                    m["stream_id"] = jnum(static_cast<double>(ev.stream_id));
+                    m["depth"]     = jnum(static_cast<double>(ev.depth));
+                    m["ok"]        = jbool(ev.ok);
+                    m["status"]    = jstr(ev.ok ? "ok" : "failed");
+                    emit("stream_end", p);
+                    break;
+                }
+            }
+        };
 
-        // Post-send: distinguish tenant revoke (unauthorized) from a
-        // caller cancel via /v1/requests/:id/cancel (cancelled).
+        const std::string requested = is_auto_agent ? std::string{} : agent_id;
+        core::TurnResult res = rt.dispatch(
+            message,
+            conversation_id > 0 ? &conv_history : nullptr,
+            requested,
+            topts);
+
         const bool tenant_revoked = !refresh_active_tenant(tenants, tenant);
 
         auto done = jobj();
@@ -10423,73 +10105,73 @@ void handle_orchestrate(int fd, const HttpRequest& req,
             m["error_code"] = jstr("unauthorized");
             m["content"]    = jstr("");
         } else {
-            m["ok"] = jbool(resp.ok);
-            if (resp.gate_approved) m["gate_approved"] = jbool(true);
-            if (resp.budget_exhausted) m["budget_exhausted"] = jbool(true);
-            if (!resp.ok) {
-                // Never proxy the provider's free-form error message —
-                // log it operator-side, ship a fixed taxonomy on the wire.
-                const char* code = sanitised_provider_error_code(resp.error_type);
+            m["ok"] = jbool(res.ok);
+            if (res.budget_exhausted) m["budget_exhausted"] = jbool(true);
+            if (!res.ok) {
+                const char* code = sanitised_provider_error_code(res.error_type);
                 m["error"]      = jstr(sanitised_provider_error_message(code));
                 m["error_code"] = jstr(code);
                 std::fprintf(stderr,
                     "[arbiter] tenant=%lld request=%s upstream error: type=%s message=%s\n",
                     static_cast<long long>(tenant.id), request_id.c_str(),
-                    resp.error_type.c_str(), resp.error.c_str());
+                    res.error_type.c_str(), res.error.c_str());
             }
-            m["content"] = jstr(resp.content);
+            m["content"] = jstr(res.content);
         }
-        m["input_tokens"]  = jnum(static_cast<double>(resp.input_tokens));
-        m["output_tokens"] = jnum(static_cast<double>(resp.output_tokens));
-        m["files_bytes"]   = jnum(static_cast<double>(bytes_captured.load()));
-
-        m["tenant_id"]   = jnum(static_cast<double>(tenant.id));
-        m["request_id"]  = jstr(request_id);
-        if (conversation_id > 0)
+        m["agent"]               = jstr(res.agent_id);
+        m["model"]               = jstr(res.model);
+        m["turns_used"]          = jnum(static_cast<double>(res.turns_used));
+        m["tool_calls_executed"] = jnum(static_cast<double>(res.tool_calls_executed));
+        m["input_tokens"]        = jnum(static_cast<double>(res.input_tokens));
+        m["output_tokens"]       = jnum(static_cast<double>(res.output_tokens));
+        m["files_bytes"]         = jnum(static_cast<double>(bytes_captured.load()));
+        m["tenant_id"]           = jnum(static_cast<double>(tenant.id));
+        m["request_id"]          = jstr(request_id);
+        if (conversation_id > 0) {
             m["conversation_id"] = jnum(static_cast<double>(conversation_id));
+        }
 
         auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - start_time).count();
         m["duration_ms"] = jnum(static_cast<double>(elapsed_ms));
-        metric_scope.ok  = !tenant_revoked && resp.ok;
+        metric_scope.ok  = !tenant_revoked && res.ok;
         emit("done", done);
 
-        // Flush any pending coalesced text and stamp the run terminal.
-        // close() is idempotent; re-entry from the catch-all below
-        // would be a no-op.
         sse.close();
         if (request_status_created) {
             const int64_t completed = static_cast<int64_t>(
                 std::chrono::duration_cast<std::chrono::seconds>(
                     std::chrono::system_clock::now().time_since_epoch()).count());
-            const bool ok_final = !tenant_revoked && resp.ok;
+            const bool ok_final = !tenant_revoked && res.ok;
             std::string terminal_state = ok_final ? "completed" : "failed";
             std::optional<std::string> status_error;
-            if (!tenant_revoked && resp.error_type == "cancelled") {
+            if (!tenant_revoked && res.error_type == "cancelled") {
                 terminal_state = "canceled";
                 status_error   = std::optional<std::string>("cancelled");
             } else if (!ok_final) {
                 if (tenant_revoked) {
                     status_error = std::optional<std::string>("tenant disabled");
                 } else {
-                    const char* code = sanitised_provider_error_code(resp.error_type);
+                    const char* code = sanitised_provider_error_code(res.error_type);
                     status_error = std::optional<std::string>(
                         sanitised_provider_error_message(code));
                 }
             }
             tenants.update_request_status(request_id,
                 std::optional<std::string>(terminal_state),
-                completed,
-                status_error,
-                std::nullopt);
+                completed, status_error, std::nullopt);
         }
 
-        const bool assistant_persisted = persist_blocking_conversation_turn(
-            *orch, tenants, tenant.id, conversation_id, agent_id,
-            resp, request_id, !tenant_revoked, log_error);
-        if (!tenant_revoked && should_persist_conversation_turn(resp) &&
-            assistant_persisted) {
-            prepared_turn.commit();
+        if (conversation_id > 0 && !tenant_revoked && res.ok) {
+            try {
+                tenants.append_message(tenant.id, conversation_id,
+                                       "assistant", res.content,
+                                       res.input_tokens, res.output_tokens,
+                                       request_id);
+                prepared_turn.commit();
+            } catch (...) {
+                log_error("assistant message could not be persisted to conversation");
+            }
         }
     } catch (const std::exception& e) {
         log_operator_error("orchestration failed", e);
@@ -10505,6 +10187,18 @@ void handle_orchestrate(int fd, const HttpRequest& req,
 
 void set_tool_conversation_tls(int64_t conversation_id) {
     g_tls_tool_conversation_id = conversation_id;
+}
+
+SearchInvoker make_search_invoker(const ApiServerOptions& opts) {
+    return make_search_invoker_callback(opts);
+}
+
+MCPInvoker make_mcp_invoker(
+    const ApiServerOptions& opts,
+    const std::function<void(const std::string&)>& log_error) {
+    auto mgr = make_mcp_manager(opts, log_error);
+    if (!mgr || mgr->server_names().empty()) return nullptr;
+    return make_mcp_invoker_callback(std::move(mgr));
 }
 
 void wire_orchestrator_tools(Orchestrator& orch,
@@ -10878,10 +10572,10 @@ void handle_event_ingest(int fd, HttpRequest req,
             tenant_agents.reserve(records.size());
             for (const auto& rec : records) {
                 try {
-                    auto c = Constitution::from_json(rec.agent_def_json);
-                    if (c.event_types.empty()) continue;
+                    auto spec = core::AgentSpec::from_json(rec.agent_def_json);
+                    if (spec.event_types.empty()) continue;
                     tenant_agents.emplace_back(rec.agent_id,
-                                               std::move(c.event_types));
+                                               std::move(spec.event_types));
                 } catch (const std::exception& e) {
                     Logger::global().warn("route_event_skip_tenant_agent", {
                         {"agent_id", rec.agent_id},
@@ -11253,7 +10947,9 @@ void ApiServer::stop() {
     }
     if (drain_seconds > 0 && initial > 0) {
         std::unique_lock<std::mutex> lk(drain_mu_);
-        drain_cv_.wait_for(lk, std::chrono::seconds(drain_seconds),
+        // Use system_clock wait_until (pthread_cond_timedwait) for GCC 11 libtsan.
+        drain_cv_.wait_until(lk,
+            std::chrono::system_clock::now() + std::chrono::seconds(drain_seconds),
             [this]{ return active_connections_.load(
                         std::memory_order_acquire) == 0; });
     }

@@ -48,6 +48,7 @@
 // architecture the path of least resistance.
 
 #include "api_client.h"
+#include "commands.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -83,9 +84,11 @@ struct Tenant;
 // dangling pointer.
 struct InFlightRegistry {
     struct Entry {
-        Orchestrator*      orch        = nullptr;
-        int64_t            tenant_id   = 0;
-        std::atomic<bool>* cancel_flag = nullptr;  // reconcile; JIT ensure also sets orch
+        Orchestrator*                orch         = nullptr;
+        int64_t                      tenant_id    = 0;
+        std::atomic<bool>*           cancel_flag  = nullptr;  // reconcile; JIT ensure also sets cancel_token
+        ApiClient*                   client       = nullptr;  // v2 CoreRuntime client
+        std::shared_ptr<CancelToken> cancel_token;            // v2 CoreRuntime per-request cancel
     };
     std::mutex                           mu;
     std::unordered_map<std::string, Entry> by_id;
@@ -197,6 +200,10 @@ struct ApiServerOptions {
     // operators terminating TLS in front of arbiter should set this
     // explicitly so cards advertise the public https:// origin.
     std::string public_base_url;
+
+    // Optional test seam propagated into per-request v2 ApiClients.
+    // Production leaves this empty.
+    ApiClient::ScriptedTransport scripted_transport;
 
 };
 
@@ -317,6 +324,13 @@ void wire_orchestrator_tools(Orchestrator& orch,
 // Per-exec-thread override for tool conversation scope.  Pane exec threads
 // set this at turn start so concurrent panes don't share one atomic id.
 void set_tool_conversation_tls(int64_t conversation_id);
+
+// Shared v2 native tool bridges built from ApiServerOptions (used by both
+// HTTP handlers and one-shot CLI `--send`).  Returns null when unconfigured.
+SearchInvoker make_search_invoker(const ApiServerOptions& opts);
+MCPInvoker    make_mcp_invoker(
+    const ApiServerOptions& opts,
+    const std::function<void(const std::string&)>& log_error = {});
 
 class ApiServer {
 public:

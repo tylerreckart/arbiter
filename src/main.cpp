@@ -14,6 +14,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <cstdlib>
 
 using arbiter::get_config_dir;
@@ -141,17 +142,53 @@ int main(int argc, char* argv[]) {
             return 0;
         }
         if (arg1 == "--send" || arg1 == "send") {
-            if (argc < 4) {
-                std::cerr << "Usage: arbiter --send <agent_id> <message>\n";
+            std::string model_override;
+            std::string workspace_root;
+            std::optional<bool> allow_host_exec;
+            std::vector<std::string> positional;
+            for (int i = 2; i < argc; ) {
+                std::string k = argv[i];
+                if (k == "--allow-host-exec") {
+                    allow_host_exec = true;
+                    ++i;
+                    continue;
+                }
+                if (k == "--no-exec") {
+                    allow_host_exec = false;
+                    ++i;
+                    continue;
+                }
+                if ((k == "--model" || k == "--workspace") && i + 1 < argc) {
+                    if (k == "--model") model_override = argv[i + 1];
+                    else workspace_root = argv[i + 1];
+                    i += 2;
+                    continue;
+                }
+                if (k == "--model" || k == "--workspace") {
+                    std::cerr << "--send flag '" << k << "' requires a value\n";
+                    return 1;
+                }
+                positional.push_back(std::move(k));
+                ++i;
+            }
+            if (positional.empty()) {
+                std::cerr << "Usage: arbiter --send [--model ID] [--allow-host-exec] "
+                             "[--workspace DIR] [agent_id] <message>\n";
                 return 1;
             }
-            std::string agent = argv[2];
+            std::string agent;
             std::string msg;
-            for (int i = 3; i < argc; ++i) {
-                if (i > 3) msg += " ";
-                msg += argv[i];
+            if (positional.size() == 1) {
+                // Single argument => pure intent-routed JIT dispatch.
+                msg = positional[0];
+            } else {
+                agent = positional[0];
+                for (size_t i = 1; i < positional.size(); ++i) {
+                    if (i > 1) msg += " ";
+                    msg += positional[i];
+                }
             }
-            arbiter::cmd_oneshot(agent, msg);
+            arbiter::cmd_oneshot(agent, msg, model_override, allow_host_exec, workspace_root);
             return 0;
         }
         // Tenant identity admin — `arbiter --api` uses the resulting

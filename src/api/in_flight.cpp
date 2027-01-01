@@ -13,7 +13,16 @@ InFlightScope::InFlightScope(InFlightRegistry& reg, std::string id,
                              std::atomic<bool>* cancel_flag)
     : reg_(reg), id_(std::move(id)) {
     std::lock_guard<std::mutex> lk(reg_.mu);
-    reg_.by_id[id_] = {orch, tenant_id, cancel_flag};
+    reg_.by_id[id_] = {orch, tenant_id, cancel_flag, nullptr, nullptr};
+}
+
+InFlightScope::InFlightScope(InFlightRegistry& reg, std::string id,
+                             ApiClient* client, std::shared_ptr<CancelToken> token,
+                             int64_t tenant_id,
+                             std::atomic<bool>* cancel_flag)
+    : reg_(reg), id_(std::move(id)) {
+    std::lock_guard<std::mutex> lk(reg_.mu);
+    reg_.by_id[id_] = {nullptr, tenant_id, cancel_flag, client, std::move(token)};
 }
 
 InFlightScope::~InFlightScope() {
@@ -26,6 +35,8 @@ void InFlightRegistry::cancel_for_tenant(int64_t tenant_id) {
     for (auto& [_, entry] : by_id) {
         if (entry.tenant_id == tenant_id) {
             if (entry.orch) entry.orch->cancel();
+            if (entry.cancel_token) entry.cancel_token->request_cancel();
+            if (entry.client) entry.client->cancel();
             if (entry.cancel_flag) entry.cancel_flag->store(true);
         }
     }

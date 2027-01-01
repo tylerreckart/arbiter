@@ -151,6 +151,7 @@ void CoreRuntime::register_jit_delegation_tools() {
                     child_opts = *tl_active_opts;
                     child_opts.on_text_delta = nullptr;  // don't interleave child prose on parent stream
                     child_opts.stream = false;
+                    child_opts.user_parts.clear();
                 }
                 child_opts.workspace_root = ctx.workspace_root;
                 child_opts.depth = ctx.depth + 1;
@@ -223,6 +224,7 @@ void CoreRuntime::register_jit_delegation_tools() {
                     child_opts = *tl_active_opts;
                     child_opts.on_text_delta = nullptr;
                     child_opts.stream = false;
+                    child_opts.user_parts.clear();
                 }
                 child_opts.workspace_root = ctx.workspace_root;
                 child_opts.depth = ctx.depth + 1;
@@ -273,10 +275,45 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
         return out;
     }
 
+    const int sid = next_stream_id_.fetch_add(1);
+    out.stream_id = sid;
+
     Message user_msg;
     user_msg.role = "user";
     user_msg.content = user_message;
+    if (!opts.user_parts.empty()) {
+        user_msg.parts = opts.user_parts;
+    }
     history.push_back(std::move(user_msg));
+
+    {
+        RuntimeEvent ev;
+        ev.kind = RuntimeEvent::Kind::TurnStart;
+        ev.agent_id = spec.id;
+        ev.model = out.model;
+        ev.stream_id = sid;
+        ev.turn = 0;
+        ev.depth = opts.depth;
+        emit_event(opts, ev);
+    }
+
+    auto finish = [&](int turn_idx) -> TurnResult {
+        RuntimeEvent ev;
+        ev.kind = RuntimeEvent::Kind::TurnEnd;
+        ev.agent_id = spec.id;
+        ev.model = out.model;
+        ev.stream_id = sid;
+        ev.ok = out.ok;
+        ev.text = out.ok ? out.content : out.error;
+        ev.turn = turn_idx;
+        ev.depth = opts.depth;
+        ev.input_tokens = out.input_tokens;
+        ev.output_tokens = out.output_tokens;
+        ev.has_cost = out.has_cost;
+        ev.cost_usd = out.cost_usd;
+        emit_event(opts, ev);
+        return out;
+    };
 
     const auto tool_defs = registry_.definitions_for(spec.tools);
     const int max_tool_turns = std::max(1, spec.max_turns);
@@ -287,22 +324,12 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
             out.ok = false;
             out.error = "request cancelled";
             out.error_type = "cancelled";
-            return out;
+            return finish(turn);
         }
 
         const bool final_synthesis_only = (turn == max_tool_turns);
         if (final_synthesis_only) {
             out.budget_exhausted = true;
-        }
-
-        {
-            RuntimeEvent ev;
-            ev.kind = RuntimeEvent::Kind::TurnStart;
-            ev.agent_id = spec.id;
-            ev.model = out.model;
-            ev.turn = turn;
-            ev.depth = opts.depth;
-            emit_event(opts, ev);
         }
 
         ApiRequest req;
@@ -325,6 +352,7 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
                     tev.kind = RuntimeEvent::Kind::TextDelta;
                     tev.agent_id = spec.id;
                     tev.model = out.model;
+                    tev.stream_id = sid;
                     tev.text = delta;
                     tev.turn = turn;
                     tev.depth = opts.depth;
@@ -349,6 +377,7 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
             rev.kind = RuntimeEvent::Kind::ThinkingDelta;
             rev.agent_id = spec.id;
             rev.model = out.model;
+            rev.stream_id = sid;
             rev.text = resp.reasoning;
             rev.turn = turn;
             rev.depth = opts.depth;
@@ -359,16 +388,7 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
             out.ok = false;
             out.error = resp.error;
             out.error_type = resp.error_type;
-            RuntimeEvent ev;
-            ev.kind = RuntimeEvent::Kind::TurnEnd;
-            ev.agent_id = spec.id;
-            ev.model = out.model;
-            ev.ok = false;
-            ev.text = resp.error;
-            ev.turn = turn;
-            ev.depth = opts.depth;
-            emit_event(opts, ev);
-            return out;
+            return finish(turn);
         }
 
         Message asst;
@@ -378,22 +398,10 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
         asst.tool_calls = resp.tool_calls;
         history.push_back(std::move(asst));
 
-        {
-            RuntimeEvent ev;
-            ev.kind = RuntimeEvent::Kind::TurnEnd;
-            ev.agent_id = spec.id;
-            ev.model = out.model;
-            ev.ok = true;
-            ev.text = resp.content;
-            ev.turn = turn;
-            ev.depth = opts.depth;
-            emit_event(opts, ev);
-        }
-
         if (resp.tool_calls.empty() || final_synthesis_only) {
             out.ok = true;
             out.content = resp.content;
-            return out;
+            return finish(turn);
         }
 
         ToolContext tctx;
@@ -410,7 +418,7 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
                 out.ok = false;
                 out.error = "request cancelled";
                 out.error_type = "cancelled";
-                return out;
+                return finish(turn);
             }
 
             {
@@ -418,6 +426,7 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
                 ev.kind = RuntimeEvent::Kind::ToolStart;
                 ev.agent_id = spec.id;
                 ev.model = out.model;
+                ev.stream_id = sid;
                 ev.tool_call_id = tc.id;
                 ev.tool_name = tc.name;
                 ev.tool_args = tc.arguments;
@@ -434,6 +443,7 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
                 ev.kind = RuntimeEvent::Kind::ToolEnd;
                 ev.agent_id = spec.id;
                 ev.model = out.model;
+                ev.stream_id = sid;
                 ev.tool_call_id = tc.id;
                 ev.tool_name = tc.name;
                 ev.tool_args = tc.arguments;
@@ -474,7 +484,7 @@ TurnResult CoreRuntime::run_turn(const AgentSpec& spec,
     out.ok = false;
     out.error = "Tool loop terminated unexpectedly";
     out.error_type = "internal_error";
-    return out;
+    return finish(max_tool_turns);
 }
 
 TurnResult CoreRuntime::run_ephemeral(const AgentSpec& spec,
