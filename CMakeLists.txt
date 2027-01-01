@@ -658,29 +658,20 @@ if(INDEX_BUILD_TESTS)
         tui_log_bleed
         PROPERTIES LABELS "pty")
 
-    # --- Unit tests for security-critical command functions ---
+    # --- Unit tests for security-critical command primitives ---
     add_executable(unit_commands
         tests/test_commands.cpp
         src/commands.cpp
         src/workspace_root.cpp
-        src/workspace_map.cpp
         src/ssrf_guard.cpp
-        src/styled_text.cpp
-        src/theme.cpp
-        src/tui/tui_design.cpp
-        src/json.cpp
     )
     target_include_directories(unit_commands PRIVATE
         ${CMAKE_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/third_party/doctest
-        ${OPENSSL_INCLUDE_DIR}
     )
-    target_compile_definitions(unit_commands PRIVATE
-        ARBITER_THEMES_DIR="${CMAKE_SOURCE_DIR}/themes")
     target_link_libraries(unit_commands PRIVATE
         CURL::libcurl
-        OpenSSL::SSL
-        OpenSSL::Crypto
+        Threads::Threads
     )
     add_test(NAME unit_commands COMMAND unit_commands)
 
@@ -1657,7 +1648,7 @@ if(INDEX_BUILD_TESTS)
     )
     add_test(NAME unit_secret_file COMMAND unit_secret_file)
 
-    # MCP layer (JSON-RPC framing, subprocess wrapper, /mcp dispatch).
+    # MCP layer (JSON-RPC framing, subprocess wrapper, registry, manager).
     # Live-server tests are intentionally not wired here — manual smoke
     # via `arbiter --api` covers the playwright path.
     add_executable(unit_mcp
@@ -1666,10 +1657,6 @@ if(INDEX_BUILD_TESTS)
         src/mcp/subprocess.cpp
         src/mcp/manager.cpp
         src/mcp/client.cpp
-        src/commands.cpp
-        src/workspace_root.cpp
-        src/workspace_map.cpp
-        src/ssrf_guard.cpp
         src/json.cpp
     )
     target_include_directories(unit_mcp PRIVATE
@@ -1678,7 +1665,6 @@ if(INDEX_BUILD_TESTS)
         ${OPENSSL_INCLUDE_DIR}
     )
     target_link_libraries(unit_mcp PRIVATE
-        CURL::libcurl
         OpenSSL::SSL
         OpenSSL::Crypto
         Threads::Threads
